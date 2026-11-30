@@ -4602,7 +4602,7 @@
                         </label>
                         <label style="grid-column:1 / -1; font-size:12px; font-weight:700; color:#374151;">
                             {% trans "Reason" %}
-                            <textarea id="portal-shift-reason" class="swal2-textarea" maxlength="1000" rows="3" placeholder="{% trans 'Explain why you are changing this shift.' %}" style="width:100%; margin:6px 0 0; resize:vertical;"></textarea>
+                            <textarea id="portal-shift-reason" class="swal2-textarea" maxlength="1000" rows="3" placeholder="{% trans 'Why are you changing this shift?' %}" style="width:100%; margin:6px 0 0; resize:vertical;"></textarea>
                         </label>
                     </div>
                 `,
@@ -4657,16 +4657,12 @@
                     throw new Error(data.message || '{% trans "Unable to save the shift." %}');
                 }
 
-                // The submitted shift remains pending until manager approval. Keep
-                // displaying the current approved schedule while exposing the
-                // delivery warning when SMTP is unavailable.
+                // The change is applied immediately; show the new schedule.
                 selectedEmployee.today_shift = data.today_shift;
                 updateTodayShiftCard();
                 Toast.fire({
-                    icon: data.email_sent === false ? 'warning' : 'success',
-                    title: data.email_sent === false
-                        ? `${data.message || '{% trans "Shift change submitted for approval." %}'} ${data.warning || ''}`
-                        : (data.message || '{% trans "Shift change submitted for approval." %}')
+                    icon: 'success',
+                    title: data.message || '{% trans "Shift updated." %}'
                 });
             } catch (error) {
                 console.error('Portal shift save error:', error);

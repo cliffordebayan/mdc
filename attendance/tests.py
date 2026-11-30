@@ -4056,19 +4056,18 @@ class PortalEmployeeShiftScheduleTests(TestCase):
         self.assertNotEqual(response.status_code, 403)
         payload = response.json()
         self.assertTrue(payload["success"])
-        self.assertTrue(payload["pending_approval"])
-        self.assertTrue(payload["email_sent"])
-        pending = ShiftRequest._base_manager.get(
+        self.assertFalse(payload["pending_approval"])
+        record = ShiftRequest._base_manager.get(
             employee_id=self.employee,
             request_source="portal",
             requested_day=self.monday,
-            approved=False,
+            approved=True,
             canceled=False,
         )
-        self.assertEqual(pending.requested_start_time, time(7, 30))
-        self.assertEqual(pending.requested_end_time, time(16, 30))
-        self.assertEqual(payload["today_shift"]["start_time"], "08:00")
-        self.assertEqual(payload["today_shift"]["end_time"], "17:00")
+        self.assertEqual(record.requested_start_time, time(7, 30))
+        self.assertEqual(record.requested_end_time, time(16, 30))
+        self.assertEqual(payload["today_shift"]["start_time"], "07:30")
+        self.assertEqual(payload["today_shift"]["end_time"], "16:30")
 
     def test_friday_override_does_not_carry_into_following_monday(self):
         update_employee_shift_schedule(
@@ -4110,7 +4109,7 @@ class PortalEmployeeShiftScheduleTests(TestCase):
 
     @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
     @patch("attendance.views.portal._ip_is_allowed", return_value=True)
-    def test_portal_shift_schedule_creates_manager_approval_request(
+    def test_portal_shift_schedule_applies_shift_immediately(
         self,
         _ip_allowed_mock,
         _now_mock,
@@ -4119,88 +4118,90 @@ class PortalEmployeeShiftScheduleTests(TestCase):
         payload = json.loads(response.content)
 
         self.assertTrue(payload["success"])
+        self.assertFalse(payload["pending_approval"])
+        self.assertEqual(payload["message"], "Shift updated.")
         work_info = EmployeeWorkInformation.objects.get(employee_id=self.employee)
         self.assertEqual(work_info.shift_id.owner_employee_id, self.employee.pk)
         schedule = EmployeeShiftSchedule._base_manager.get(
             shift_id=work_info.shift_id,
             day=self.monday,
         )
-        self.assertEqual(schedule.start_time, time(8, 0))
-        self.assertEqual(schedule.end_time, time(17, 0))
-        pending = ShiftRequest._base_manager.get(
+        self.assertEqual(schedule.start_time, time(7, 30))
+        self.assertEqual(schedule.end_time, time(16, 30))
+        record = ShiftRequest._base_manager.get(
             employee_id=self.employee,
             request_source="portal",
             requested_day=self.monday,
-            approved=False,
-            canceled=False,
         )
-        self.assertEqual(pending.description, "Schedule adjustment")
-        self.assertEqual(pending.requested_start_time, time(7, 30))
-        self.assertEqual(pending.requested_end_time, time(16, 30))
-        self.assertEqual(payload["today_shift"]["start_time"], "08:00")
-        self.assertEqual(payload["today_shift"]["end_time"], "17:00")
+        self.assertTrue(record.approved)
+        self.assertFalse(record.canceled)
+        self.assertEqual(record.approved_by, self.employee)
+        self.assertIsNotNone(record.approved_at)
+        self.assertEqual(record.description, "Schedule adjustment")
+        self.assertEqual(record.requested_start_time, time(7, 30))
+        self.assertEqual(record.requested_end_time, time(16, 30))
+        self.assertEqual(payload["request_id"], record.pk)
+        self.assertEqual(payload["today_shift"]["start_time"], "07:30")
+        self.assertEqual(payload["today_shift"]["end_time"], "16:30")
+        self.assertEqual(payload["today_shift"]["approval_status"], "approved")
+        self.assertIsNone(payload["today_shift"]["pending_request_id"])
 
     @patch("notifications.signals.notify")
     @patch("attendance.views.portal._ip_is_allowed", return_value=True)
     @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
-    def test_portal_shift_request_stays_pending_when_email_delivery_fails(
+    def test_portal_shift_change_notifies_manager_in_app_without_email(
         self,
         _now_mock,
         _ip_allowed_mock,
         notify_mock,
     ):
-        response = self._post_shift_schedule(email_sent=False)
+        with patch(
+            "attendance.views.portal._send_portal_shift_change_email"
+        ) as email_mock:
+            request = RequestFactory().post(
+                "/attendance/portal/shift-schedule/",
+                {
+                    "employee_id": str(self.employee.id),
+                    "start_time": "07:30",
+                    "end_time": "16:30",
+                    "reason": "Schedule adjustment",
+                },
+            )
+            attach_session(request)
+            request.session["portal_pin_verification"] = {
+                "employee_id": str(self.employee.id),
+                "verified_at": datetime.now().timestamp(),
+            }
+            _thread_locals.request = request
+            try:
+                response = portal_shift_schedule(request)
+            finally:
+                _thread_locals.request = None
         payload = json.loads(response.content)
 
         self.assertTrue(payload["success"])
-        self.assertTrue(payload["pending_approval"])
-        self.assertFalse(payload["email_sent"])
-        self.assertIn("warning", payload)
-        self.assertEqual(payload["email_error_code"], "SHIFT_EMAIL_SEND_FAILED")
-        pending = ShiftRequest._base_manager.get(
-            employee_id=self.employee,
-            request_source="portal",
-            requested_day=self.monday,
-            approved=False,
-            canceled=False,
-        )
-        self.assertEqual(pending.requested_start_time, time(7, 30))
-        self.assertEqual(
-            notify_mock.send.call_args.kwargs["redirect"],
-            f"{reverse('shift-request-view')}?shift_request_id={pending.pk}",
-        )
-
-    @patch("notifications.signals.notify")
-    @patch("attendance.views.portal._ip_is_allowed", return_value=True)
-    @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
-    def test_portal_shift_request_without_manager_email_stays_pending(
-        self,
-        _now_mock,
-        _ip_allowed_mock,
-        notify_mock,
-    ):
-        self.manager_user.email = ""
-        self.manager_user.save(update_fields=["email"])
-        self.manager.email = ""
-        self.manager.save(update_fields=["email"])
-
-        response = self._post_shift_schedule(email_sent=False)
-        payload = json.loads(response.content)
-
-        self.assertTrue(payload["success"])
-        self.assertFalse(payload["email_sent"])
-        self.assertTrue(
-            ShiftRequest._base_manager.filter(
-                employee_id=self.employee,
-                request_source="portal",
-                approved=False,
-                canceled=False,
-            ).exists()
-        )
+        email_mock.assert_not_called()
         notify_mock.send.assert_called_once()
+        kwargs = notify_mock.send.call_args.kwargs
+        self.assertEqual(kwargs["recipient"], self.manager_user)
+        self.assertIn("changed their", kwargs["verb"])
+        record = ShiftRequest._base_manager.get(
+            employee_id=self.employee, request_source="portal"
+        )
+        self.assertEqual(
+            kwargs["redirect"],
+            f"{reverse('shift-request-view')}?shift_request_id={record.pk}",
+        )
 
+    @patch("notifications.signals.notify")
     @patch("attendance.views.portal._ip_is_allowed", return_value=True)
-    def test_portal_shift_schedule_requires_reporting_manager(self, _ip_allowed_mock):
+    @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
+    def test_portal_shift_schedule_works_without_reporting_manager(
+        self,
+        _now_mock,
+        _ip_allowed_mock,
+        notify_mock,
+    ):
         EmployeeWorkInformation.objects.filter(employee_id=self.employee).update(
             reporting_manager_id=None
         )
@@ -4208,11 +4209,44 @@ class PortalEmployeeShiftScheduleTests(TestCase):
         response = self._post_shift_schedule()
         payload = json.loads(response.content)
 
-        self.assertFalse(payload["success"])
-        self.assertEqual(response.status_code, 422)
+        self.assertTrue(payload["success"])
+        self.assertEqual(response.status_code, 200)
+        record = ShiftRequest._base_manager.get(employee_id=self.employee)
+        self.assertTrue(record.approved)
+        self.assertIsNone(record.reporting_manager_id)
+        work_info = EmployeeWorkInformation.objects.get(employee_id=self.employee)
+        schedule = EmployeeShiftSchedule._base_manager.get(
+            shift_id=work_info.shift_id,
+            day=self.monday,
+        )
+        self.assertEqual(schedule.start_time, time(7, 30))
+        notify_mock.send.assert_not_called()
+
+    @patch("attendance.views.portal._ip_is_allowed", return_value=True)
+    @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
+    def test_portal_shift_change_supersedes_old_pending_request(
+        self,
+        _now_mock,
+        _ip_allowed_mock,
+    ):
+        old_pending = self._portal_shift_request(status="pending")
+
+        response = self._post_shift_schedule(start_time="06:00", end_time="15:00")
+        payload = json.loads(response.content)
+
+        self.assertTrue(payload["success"])
+        old_pending.refresh_from_db()
+        self.assertTrue(old_pending.canceled)
+        self.assertFalse(old_pending.approved)
+        new_record = ShiftRequest._base_manager.get(pk=payload["request_id"])
+        self.assertTrue(new_record.approved)
+        self.assertEqual(new_record.requested_start_time, time(6, 0))
         self.assertFalse(
             ShiftRequest._base_manager.filter(
-                employee_id=self.employee
+                employee_id=self.employee,
+                request_source="portal",
+                approved=False,
+                canceled=False,
             ).exists()
         )
 
@@ -4230,24 +4264,26 @@ class PortalEmployeeShiftScheduleTests(TestCase):
         payload = json.loads(response.content)
 
         self.assertTrue(payload["success"])
-        self.assertEqual(payload["today_shift"]["start_display"], "8:00 AM")
-        self.assertEqual(payload["today_shift"]["end_display"], "5:00 PM")
+        self.assertEqual(payload["today_shift"]["start_display"], "8:00 PM")
+        self.assertEqual(payload["today_shift"]["end_display"], "5:00 AM")
+        self.assertTrue(payload["today_shift"]["is_night_shift"])
         work_info = EmployeeWorkInformation.objects.get(employee_id=self.employee)
         schedule = EmployeeShiftSchedule.objects.get(
             shift_id=work_info.shift_id,
             day=self.monday,
         )
-        self.assertFalse(schedule.is_night_shift)
+        self.assertTrue(schedule.is_night_shift)
+        self.assertEqual(schedule.start_time, time(20, 0))
+        self.assertEqual(schedule.end_time, time(5, 0))
         self.assertEqual(schedule.minimum_working_hour, "09:00")
-        pending = ShiftRequest._base_manager.get(
+        record = ShiftRequest._base_manager.get(
             employee_id=self.employee,
             request_source="portal",
             requested_day=self.monday,
-            approved=False,
-            canceled=False,
         )
-        self.assertEqual(pending.requested_start_time, time(20, 0))
-        self.assertEqual(pending.requested_end_time, time(5, 0))
+        self.assertTrue(record.approved)
+        self.assertEqual(record.requested_start_time, time(20, 0))
+        self.assertEqual(record.requested_end_time, time(5, 0))
 
     @patch("attendance.views.portal._ip_is_allowed", return_value=True)
     @patch("attendance.views.portal.get_real_now", return_value=datetime(2026, 9, 28, 9, 0))
@@ -4358,7 +4394,7 @@ class PortalEmployeeShiftScheduleTests(TestCase):
                 employee_id=self.employee,
                 request_source="portal",
                 requested_day=self.monday,
-                approved=False,
+                approved=True,
                 canceled=False,
                 description="New shift reason",
             ).exists()

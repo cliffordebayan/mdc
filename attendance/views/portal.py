@@ -3121,15 +3121,9 @@ def _portal_shift_schedule(request):
             status=200,
         )
 
-    _, reporting_manager, manager_email = _portal_reporting_manager(employee)
-    if not reporting_manager:
-        return JsonResponse(
-            {
-                "success": False,
-                "message": "A reporting manager must be configured before submitting a shift change.",
-            },
-            status=422,
-        )
+    # Portal shift changes apply immediately; the manager is optional and
+    # only receives an in-app FYI.
+    _, reporting_manager, _manager_email = _portal_reporting_manager(employee)
 
     start_time_value = (request.POST.get("start_time") or "").strip()
     end_time_value = (request.POST.get("end_time") or "").strip()
@@ -3180,67 +3174,79 @@ def _portal_shift_schedule(request):
         )
     minimum_working_hour = SHIFT_MINIMUM_WORKING_HOUR
     try:
-        ensure_employee_owned_shift(employee)
-        work_info = EmployeeWorkInformation._base_manager.filter(
-            employee_id=employee
-        ).select_related("shift_id", "reporting_manager_id").first()
-        pending_request = ShiftRequest._base_manager.filter(
-            employee_id=employee,
-            request_source="portal",
-            requested_day=day,
-            approved=False,
-            canceled=False,
-        ).first()
-        if pending_request:
-            return JsonResponse(
-                {
-                    "success": False,
-                    "message": "A shift change request for this day is already pending approval.",
-                },
-                status=200,
+        with transaction.atomic():
+            ensure_employee_owned_shift(employee)
+            work_info = EmployeeWorkInformation._base_manager.filter(
+                employee_id=employee
+            ).select_related("shift_id", "reporting_manager_id").first()
+
+            # Older pending portal requests for this day are superseded by the
+            # change being applied now.
+            ShiftRequest._base_manager.filter(
+                employee_id=employee,
+                request_source="portal",
+                requested_day=day,
+                approved=False,
+                canceled=False,
+            ).update(
+                canceled=True,
+                decision_note="Superseded by a direct portal shift change.",
             )
 
-        shift_request = ShiftRequest._base_manager.create(
-            employee_id=employee,
-            shift_id=work_info.shift_id,
-            previous_shift_id=work_info.shift_id,
-            requested_date=date_today,
-            requested_till=None,
-            is_permanent_shift=True,
-            description=reason,
-            request_source="portal",
-            requested_day=day,
-            requested_start_time=start_time,
-            requested_end_time=end_time,
-            requested_minimum_working_hour=minimum_working_hour,
-            reporting_manager_id=reporting_manager,
-        )
-        email_sent = False
-        try:
-            email_sent = _send_portal_shift_change_email(request, shift_request)
-        except Exception:
-            logger.exception(
-                "Portal shift change email delivery failed for request %s",
-                shift_request.pk,
+            update_employee_shift_schedule(
+                employee,
+                day,
+                start_time,
+                end_time,
+                minimum_working_hour=minimum_working_hour,
             )
-        try:
-            from notifications.signals import notify
+            synchronize_portal_attendance_shift(employee, datetime_now)
 
-            if shift_request.reporting_manager_id:
+            # Approved record kept for the audit trail in Shift Requests.
+            shift_request = ShiftRequest._base_manager.create(
+                employee_id=employee,
+                shift_id=work_info.shift_id,
+                previous_shift_id=work_info.shift_id,
+                requested_date=date_today,
+                requested_till=None,
+                is_permanent_shift=True,
+                description=reason,
+                request_source="portal",
+                requested_day=day,
+                requested_start_time=start_time,
+                requested_end_time=end_time,
+                requested_minimum_working_hour=minimum_working_hour,
+                reporting_manager_id=reporting_manager,
+                approved=True,
+                canceled=False,
+                approved_by=employee,
+                approved_at=timezone.now(),
+                decision_note="Applied directly from the attendance portal.",
+            )
+        if reporting_manager and getattr(reporting_manager, "employee_user_id", None):
+            try:
+                from notifications.signals import notify
+
                 notify.send(
                     employee,
-                    recipient=shift_request.reporting_manager_id.employee_user_id,
-                    verb="A portal shift change request is waiting for your approval.",
+                    recipient=reporting_manager.employee_user_id,
+                    verb=(
+                        f"{employee} changed their {day} shift to "
+                        f"{start_time:%I:%M %p} - {end_time:%I:%M %p}."
+                    ),
                     redirect=_portal_shift_request_view_url(shift_request.pk),
                     icon="time-outline",
                 )
-        except Exception:
-            logger.debug("Portal shift change notification failed", exc_info=True)
+            except Exception:
+                logger.debug("Portal shift change notification failed", exc_info=True)
     except IntegrityError:
+        logger.exception(
+            "Portal shift change integrity error for employee %s", employee_id
+        )
         return JsonResponse(
             {
                 "success": False,
-                "message": "A shift change request for this day is already pending approval.",
+                "message": "Unable to save the shift. Please try again.",
             },
             status=409,
         )
@@ -3272,32 +3278,10 @@ def _portal_shift_schedule(request):
     return JsonResponse(
         {
             "success": True,
-            "message": "Shift change submitted for manager approval.",
+            "message": "Shift updated.",
             "today_shift": _portal_shift_payload(employee, date_today),
-            "pending_approval": True,
+            "pending_approval": False,
             "request_id": shift_request.pk,
-            "email_sent": email_sent,
-            **(
-                {
-                    "warning": (
-                        "The manager email could not be delivered. "
-                        "Please notify the administrator."
-                    )
-                }
-                if not email_sent
-                else {}
-            ),
-            **(
-                {
-                    "email_error_code": getattr(
-                        request,
-                        "_portal_shift_email_error_code",
-                        "SHIFT_EMAIL_SEND_FAILED",
-                    )
-                }
-                if not email_sent
-                else {}
-            ),
         },
         status=200,
     )
