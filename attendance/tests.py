@@ -2937,18 +2937,39 @@ class PortalAutoCheckoutTests(SimpleTestCase):
 
 
 class AttendanceSchedulerAutoCheckoutTests(SimpleTestCase):
+    SHIFT_ID = 10
+    DAY_ID = 1
+
+    def _activity(self, **extra):
+        values = {
+            "pk": 1,
+            "employee_id": SimpleNamespace(employee_user_id=SimpleNamespace()),
+            "attendance_date": date(2026, 6, 5),
+            "shift_day_id": self.DAY_ID,
+        }
+        values.update(extra)
+        return SimpleNamespace(**values)
+
+    def _attendance(self, activity, shift_id=None):
+        return SimpleNamespace(
+            employee_id=activity.employee_id,
+            shift_id_id=self.SHIFT_ID if shift_id is None else shift_id,
+        )
+
     def _run_scheduler(
         self,
         current_time,
         *,
         is_night_shift=False,
         auto_punch_out_time=time(17, 30),
-        activities=(),
+        activity_ids=(1,),
         locked_activity=None,
-        attendance=None,
+        attendances=(),
+        lock_acquired=True,
     ):
         with (
             patch("attendance.scheduler.transaction.atomic") as atomic_mock,
+            patch("attendance.scheduler._auto_checkout_lock") as lock_mock,
             patch("attendance.views.clock_in_out.clock_out") as clock_out_mock,
             patch("attendance.models.Attendance") as attendance_model,
             patch("attendance.models.AttendanceActivity") as activity_model,
@@ -2957,68 +2978,36 @@ class AttendanceSchedulerAutoCheckoutTests(SimpleTestCase):
         ):
             now_mock.return_value = timezone.make_aware(current_time)
             atomic_mock.return_value = nullcontext()
+            lock_mock.return_value = nullcontext(lock_acquired)
 
-            employee = SimpleNamespace(employee_user_id=SimpleNamespace())
             schedule = SimpleNamespace(
-                day=SimpleNamespace(),
-                shift_id=SimpleNamespace(),
+                shift_id_id=self.SHIFT_ID,
+                day_id=self.DAY_ID,
                 is_night_shift=is_night_shift,
                 auto_punch_out_time=auto_punch_out_time,
             )
-            schedule_model.objects.filter.return_value.select_related.return_value.iterator.return_value = iter(
-                [schedule]
-            )
-            activity_model.objects.filter.return_value.select_related.return_value.order_by.return_value.iterator.return_value = iter(
-                activities
+            schedule_model.objects.filter.return_value.select_related.return_value = [
+                schedule
+            ]
+            activity_model.objects.filter.return_value.order_by.return_value.values_list.return_value = list(
+                activity_ids
             )
             activity_model.objects.select_for_update.return_value.select_related.return_value.filter.return_value.order_by.return_value.first.return_value = locked_activity
-            attendance_model.objects.select_for_update.return_value.filter.return_value.order_by.return_value.first.return_value = attendance
+            attendance_model.objects.select_for_update.return_value.filter.return_value.order_by.return_value = list(
+                attendances
+            )
 
             auto_checkout_attendance()
-            return clock_out_mock, employee
+            return clock_out_mock
 
-    @patch("attendance.scheduler.transaction.atomic")
-    @patch("attendance.views.clock_in_out.clock_out")
-    @patch("attendance.models.Attendance")
-    @patch("attendance.models.AttendanceActivity")
-    @patch("base.models.EmployeeShiftSchedule")
-    @patch("attendance.scheduler.timezone.now")
-    def test_expired_schedule_clocks_out_open_activity(
-        self,
-        now_mock,
-        schedule_model,
-        activity_model,
-        attendance_model,
-        clock_out_mock,
-        atomic_mock,
-    ):
-        now_mock.return_value = timezone.make_aware(datetime(2026, 6, 5, 18, 0))
-        atomic_mock.return_value = nullcontext()
+    def test_expired_schedule_clocks_out_open_activity(self):
+        activity = self._activity()
 
-        employee = SimpleNamespace(employee_user_id=SimpleNamespace())
-        schedule = SimpleNamespace(
-            day=SimpleNamespace(),
-            shift_id=SimpleNamespace(),
-            is_night_shift=False,
-            auto_punch_out_time=time(17, 30),
+        clock_out_mock = self._run_scheduler(
+            datetime(2026, 6, 5, 18, 0),
+            locked_activity=activity,
+            attendances=[self._attendance(activity)],
         )
-        activity = SimpleNamespace(
-            pk=1,
-            employee_id=employee,
-            attendance_date=date(2026, 6, 5),
-        )
-        attendance = SimpleNamespace(employee_id=employee)
-
-        schedule_model.objects.filter.return_value.select_related.return_value.iterator.return_value = iter(
-            [schedule]
-        )
-        activity_model.objects.filter.return_value.select_related.return_value.order_by.return_value.iterator.return_value = iter(
-            [activity]
-        )
-        activity_model.objects.select_for_update.return_value.select_related.return_value.filter.return_value.order_by.return_value.first.return_value = activity
-        attendance_model.objects.select_for_update.return_value.filter.return_value.order_by.return_value.first.return_value = attendance
-
-        auto_checkout_attendance()
 
         clock_out_mock.assert_called_once()
         request = clock_out_mock.call_args.args[0]
@@ -3031,20 +3020,14 @@ class AttendanceSchedulerAutoCheckoutTests(SimpleTestCase):
         self.assertTrue(request.is_auto_punch_out)
 
     def test_night_shift_uses_next_day_checkout_date(self):
-        activity = SimpleNamespace(
-            pk=1,
-            employee_id=SimpleNamespace(employee_user_id=SimpleNamespace()),
-            attendance_date=date(2026, 6, 5),
-        )
-        attendance = SimpleNamespace(employee_id=activity.employee_id)
+        activity = self._activity()
 
-        clock_out_mock, _ = self._run_scheduler(
+        clock_out_mock = self._run_scheduler(
             datetime(2026, 6, 6, 8, 0),
             is_night_shift=True,
             auto_punch_out_time=time(7, 30),
-            activities=[activity],
             locked_activity=activity,
-            attendance=attendance,
+            attendances=[self._attendance(activity)],
         )
 
         request = clock_out_mock.call_args.args[0]
@@ -3052,33 +3035,23 @@ class AttendanceSchedulerAutoCheckoutTests(SimpleTestCase):
         self.assertEqual(request.time, time(7, 30))
 
     def test_future_checkout_is_left_open(self):
-        activity = SimpleNamespace(
-            pk=1,
-            employee_id=SimpleNamespace(employee_user_id=SimpleNamespace()),
-            attendance_date=date(2026, 6, 5),
-        )
+        activity = self._activity()
 
-        clock_out_mock, _ = self._run_scheduler(
+        clock_out_mock = self._run_scheduler(
             datetime(2026, 6, 5, 17, 0),
-            activities=[activity],
             locked_activity=activity,
-            attendance=SimpleNamespace(employee_id=activity.employee_id),
+            attendances=[self._attendance(activity)],
         )
 
         clock_out_mock.assert_not_called()
 
     def test_activity_closed_by_another_run_is_skipped(self):
-        activity = SimpleNamespace(
-            pk=1,
-            employee_id=SimpleNamespace(employee_user_id=SimpleNamespace()),
-            attendance_date=date(2026, 6, 5),
-        )
+        activity = self._activity()
 
-        clock_out_mock, _ = self._run_scheduler(
+        clock_out_mock = self._run_scheduler(
             datetime(2026, 6, 5, 18, 0),
-            activities=[activity],
             locked_activity=None,
-            attendance=SimpleNamespace(employee_id=activity.employee_id),
+            attendances=[self._attendance(activity)],
         )
 
         clock_out_mock.assert_not_called()
@@ -3086,19 +3059,61 @@ class AttendanceSchedulerAutoCheckoutTests(SimpleTestCase):
     def test_checkout_before_clock_in_is_skipped(self):
         # Activity misdated to the previous day: the computed checkout
         # (Jun 5 23:59) is before the real clock-in (Jun 6 07:37).
-        activity = SimpleNamespace(
-            pk=1,
-            employee_id=SimpleNamespace(employee_user_id=SimpleNamespace()),
-            attendance_date=date(2026, 6, 5),
+        activity = self._activity(
             in_datetime=timezone.make_aware(datetime(2026, 6, 6, 7, 37)),
         )
 
-        clock_out_mock, _ = self._run_scheduler(
+        clock_out_mock = self._run_scheduler(
             datetime(2026, 6, 6, 9, 0),
             auto_punch_out_time=time(23, 59),
-            activities=[activity],
             locked_activity=activity,
-            attendance=SimpleNamespace(employee_id=activity.employee_id),
+            attendances=[self._attendance(activity)],
+        )
+
+        clock_out_mock.assert_not_called()
+
+    def test_attendance_on_shift_without_auto_punch_schedule_is_left_open(self):
+        activity = self._activity()
+
+        clock_out_mock = self._run_scheduler(
+            datetime(2026, 6, 5, 18, 0),
+            locked_activity=activity,
+            attendances=[self._attendance(activity, shift_id=999)],
+        )
+
+        clock_out_mock.assert_not_called()
+
+    def test_activity_without_open_attendance_is_left_open(self):
+        clock_out_mock = self._run_scheduler(
+            datetime(2026, 6, 5, 18, 0),
+            locked_activity=self._activity(),
+            attendances=[],
+        )
+
+        clock_out_mock.assert_not_called()
+
+    def test_picks_the_attendance_whose_shift_has_a_schedule(self):
+        activity = self._activity()
+
+        clock_out_mock = self._run_scheduler(
+            datetime(2026, 6, 5, 18, 0),
+            locked_activity=activity,
+            attendances=[
+                self._attendance(activity, shift_id=999),
+                self._attendance(activity),
+            ],
+        )
+
+        clock_out_mock.assert_called_once()
+
+    def test_skips_when_another_worker_holds_the_lock(self):
+        activity = self._activity()
+
+        clock_out_mock = self._run_scheduler(
+            datetime(2026, 6, 5, 18, 0),
+            locked_activity=activity,
+            attendances=[self._attendance(activity)],
+            lock_acquired=False,
         )
 
         clock_out_mock.assert_not_called()

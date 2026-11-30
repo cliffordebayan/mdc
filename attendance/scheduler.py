@@ -1,10 +1,11 @@
 import datetime
 import sys
+from contextlib import contextmanager
 
 import pytz
 from apscheduler.schedulers.background import BackgroundScheduler
 from django.conf import settings
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from base.backends import logger
@@ -24,118 +25,168 @@ def _activity_clock_in_datetime(activity):
     return value
 
 
+# Arbitrary constant key for the Postgres advisory lock that keeps the
+# auto-checkout job to one gunicorn worker at a time.
+AUTO_CHECKOUT_LOCK_KEY = 72_410_001
+
+
+@contextmanager
+def _auto_checkout_lock():
+    """
+    Yield True when this process holds the auto-checkout lock.
+
+    Every gunicorn worker starts its own scheduler, so without this the job
+    runs once per worker every minute. Non-Postgres databases (tests on
+    SQLite) always get the lock.
+    """
+    if connection.vendor != "postgresql":
+        yield True
+        return
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", [AUTO_CHECKOUT_LOCK_KEY])
+        acquired = bool(cursor.fetchone()[0])
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_advisory_unlock(%s)", [AUTO_CHECKOUT_LOCK_KEY]
+                )
+
+
 def auto_checkout_attendance():
     """
     Close open attendance activities after their configured automatic checkout
     time. This runs in the scheduler so normal page requests never perform the
     attendance-wide scan.
+
+    Starts from the (few) open activities and looks up their schedule, rather
+    than scanning every open activity once per auto-punch schedule.
     """
+    with _auto_checkout_lock() as acquired:
+        if not acquired:
+            return
+        _auto_checkout_open_activities()
+
+
+def _auto_checkout_open_activities():
     from attendance.methods.utils import Request
     from attendance.models import Attendance, AttendanceActivity
     from attendance.views.clock_in_out import clock_out
     from base.models import EmployeeShiftSchedule
 
     current_time = timezone.localtime(timezone.now())
-    automatic_check_out_shifts = EmployeeShiftSchedule.objects.filter(
-        is_auto_punch_out_enabled=True,
-        auto_punch_out_time__isnull=False,
-    ).select_related("day", "shift_id")
+    schedules = {
+        (schedule.shift_id_id, schedule.day_id): schedule
+        for schedule in EmployeeShiftSchedule.objects.filter(
+            is_auto_punch_out_enabled=True,
+            auto_punch_out_time__isnull=False,
+        ).select_related("day", "shift_id")
+    }
+    if not schedules:
+        return
 
-    for shift_schedule in automatic_check_out_shifts.iterator():
-        activities = (
-            AttendanceActivity.objects.filter(
-                shift_day=shift_schedule.day,
-                clock_out_date__isnull=True,
-                clock_out__isnull=True,
-            )
-            .select_related("employee_id", "employee_id__employee_user_id")
-            .order_by("-created_at")
+    activity_ids = list(
+        AttendanceActivity.objects.filter(
+            clock_out_date__isnull=True,
+            clock_out__isnull=True,
+            shift_day__isnull=False,
         )
+        .order_by("-created_at")
+        .values_list("pk", flat=True)
+    )
 
-        for activity in activities.iterator():
-            try:
-                with transaction.atomic():
-                    # Re-read and lock the activity before acting on it. This
-                    # makes overlapping scheduler processes safe: a process
-                    # that waits for the lock will see the activity as closed
-                    # and skip it on its next query.
-                    activity = (
-                        AttendanceActivity.objects.select_for_update(of=("self",))
-                        .select_related(
-                            "employee_id", "employee_id__employee_user_id"
-                        )
-                        .filter(
-                            pk=activity.pk,
-                            clock_out_date__isnull=True,
-                            clock_out__isnull=True,
-                        )
-                        .order_by("pk")
-                        .first()
+    for activity_id in activity_ids:
+        try:
+            with transaction.atomic():
+                # Re-read and lock the activity before acting on it. This
+                # makes overlapping scheduler processes safe: a process
+                # that waits for the lock will see the activity as closed
+                # and skip it.
+                activity = (
+                    AttendanceActivity.objects.select_for_update(of=("self",))
+                    .select_related("employee_id", "employee_id__employee_user_id")
+                    .filter(
+                        pk=activity_id,
+                        clock_out_date__isnull=True,
+                        clock_out__isnull=True,
                     )
-                    if not activity:
-                        continue
-
-                    attendance = (
-                        Attendance.objects.select_for_update(of=("self",))
-                        .filter(
-                            employee_id=activity.employee_id,
-                            attendance_clock_out__isnull=True,
-                            attendance_clock_out_date__isnull=True,
-                            shift_id=shift_schedule.shift_id,
-                            attendance_day=shift_schedule.day,
-                            attendance_date=activity.attendance_date,
-                        )
-                        .order_by("pk")
-                        .first()
-                    )
-
-                    if not attendance:
-                        continue
-
-                    checkout_date = activity.attendance_date
-                    if shift_schedule.is_night_shift:
-                        checkout_date += datetime.timedelta(days=1)
-
-                    checkout_at = timezone.make_aware(
-                        datetime.datetime.combine(
-                            checkout_date,
-                            shift_schedule.auto_punch_out_time,
-                        ),
-                        timezone=timezone.get_current_timezone(),
-                    )
-
-                    if checkout_at >= current_time:
-                        continue
-
-                    clock_in_at = _activity_clock_in_datetime(activity)
-                    if clock_in_at and checkout_at <= clock_in_at:
-                        # Never stamp a clock-out earlier than the clock-in
-                        # (happens when the activity's attendance date is
-                        # behind its real clock-in date).
-                        logger.warning(
-                            "Skipped automatic checkout for activity %s: "
-                            "checkout %s is not after clock-in %s",
-                            activity.pk,
-                            checkout_at,
-                            clock_in_at,
-                        )
-                        continue
-
-                    clock_out(
-                        Request(
-                            user=attendance.employee_id.employee_user_id,
-                            date=checkout_date,
-                            time=shift_schedule.auto_punch_out_time,
-                            datetime=checkout_at,
-                            is_auto_punch_out=True,
-                        )
-                    )
-            except Exception as error:
-                logger.exception(
-                    "Automatic attendance checkout failed for activity %s: %s",
-                    activity.pk,
-                    error,
+                    .order_by("pk")
+                    .first()
                 )
+                if not activity:
+                    continue
+
+                # Same match as before: an open attendance on the activity's
+                # date and day whose shift has an auto-punch schedule for it.
+                shift_schedule = None
+                attendance = None
+                for candidate in (
+                    Attendance.objects.select_for_update(of=("self",))
+                    .filter(
+                        employee_id=activity.employee_id,
+                        attendance_clock_out__isnull=True,
+                        attendance_clock_out_date__isnull=True,
+                        attendance_day_id=activity.shift_day_id,
+                        attendance_date=activity.attendance_date,
+                    )
+                    .order_by("pk")
+                ):
+                    shift_schedule = schedules.get(
+                        (candidate.shift_id_id, activity.shift_day_id)
+                    )
+                    if shift_schedule:
+                        attendance = candidate
+                        break
+
+                if not attendance:
+                    continue
+
+                checkout_date = activity.attendance_date
+                if shift_schedule.is_night_shift:
+                    checkout_date += datetime.timedelta(days=1)
+
+                checkout_at = timezone.make_aware(
+                    datetime.datetime.combine(
+                        checkout_date,
+                        shift_schedule.auto_punch_out_time,
+                    ),
+                    timezone=timezone.get_current_timezone(),
+                )
+
+                if checkout_at >= current_time:
+                    continue
+
+                clock_in_at = _activity_clock_in_datetime(activity)
+                if clock_in_at and checkout_at <= clock_in_at:
+                    # Never stamp a clock-out earlier than the clock-in
+                    # (happens when the activity's attendance date is
+                    # behind its real clock-in date).
+                    logger.warning(
+                        "Skipped automatic checkout for activity %s: "
+                        "checkout %s is not after clock-in %s",
+                        activity.pk,
+                        checkout_at,
+                        clock_in_at,
+                    )
+                    continue
+
+                clock_out(
+                    Request(
+                        user=attendance.employee_id.employee_user_id,
+                        date=checkout_date,
+                        time=shift_schedule.auto_punch_out_time,
+                        datetime=checkout_at,
+                        is_auto_punch_out=True,
+                    )
+                )
+        except Exception as error:
+            logger.exception(
+                "Automatic attendance checkout failed for activity %s: %s",
+                activity_id,
+                error,
+            )
 
 
 def create_work_record():
