@@ -5,7 +5,17 @@
 <div class="oh-wrapper mt-4">
     <div class="oh-tabs">
 		<ul class="oh-tabs__tablist">
-			<li class="oh-tabs__tab oh-tabs__tab--active" data-target="#attendance_tab_1">
+			<li class="oh-tabs__tab oh-tabs__tab--active" data-target="#attendance_tab_activity">
+				<div>
+					<img
+						src="{% static 'images/ui/time-management.png' %}"
+						alt=""
+						style="width: 25px; height: 25px; margin-right: 3px"
+					/>
+					{% trans "Attendance Activities" %}
+				</div>
+			</li>
+			<li class="oh-tabs__tab" data-target="#attendance_tab_1">
 				<div>
 					<img
 						src="{% static 'images/ui/attendance-request.png' %}"
@@ -40,7 +50,14 @@
 			</li>
 		</ul>
 		<div class="oh-tabs__contents" id="view-container">
-			<div class="oh-tabs__content oh-tabs__content--active" id="attendance_tab_1">
+			<div class="oh-tabs__content oh-tabs__content--active" id="attendance_tab_activity">
+				<div hx-get="{% url 'employee-attendance-activity-tab' employee_id %}" hx-trigger="load" hx-swap="outerHTML">
+					<div class="d-flex justify-content-center align-items-center" style="height: 20vh">
+						<span class="oh-text--light">{% trans "Loading attendance activities..." %}</span>
+					</div>
+				</div>
+			</div>
+			<div class="oh-tabs__content" id="attendance_tab_1">
 			<!-- Sticky Table -->
 			{% if requests %}
 			<div class="oh-sticky-table">

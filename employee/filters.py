@@ -243,7 +243,16 @@ class EmployeeFilter(HorillaFilterSet):
         if not value:
             return queryset
 
-        return queryset.filter(employee_name_number_search_query(value))
+        # Each word must match the employee's name/number or their branch
+        # (name or code), so "Makati" or "Makati Juan" both work.
+        search_query = Q()
+        for token in value.split():
+            search_query &= (
+                employee_name_number_search_query(token)
+                | Q(employee_work_info__branch_id__branch__icontains=token)
+                | Q(employee_work_info__branch_id__branch_code__icontains=token)
+            )
+        return queryset.filter(search_query)
 
 
 class EmployeeReGroup:

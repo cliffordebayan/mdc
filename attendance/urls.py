@@ -143,6 +143,16 @@ urlpatterns = [
         name="profile-attendance-tab",
     ),
     path("attendance-tab/<int:emp_id>", views.attendance_tab, name="attendance-tab"),
+    path(
+        "employee-attendance-activity-tab/<int:emp_id>/",
+        views.employee_attendance_activity_tab,
+        name="employee-attendance-activity-tab",
+    ),
+    path(
+        "employee-attendance-activity-export-start/<int:emp_id>/",
+        views.employee_attendance_activity_export_start,
+        name="employee-attendance-activity-export-start",
+    ),
     path("attendance-create", views.attendance_create, name="attendance-create"),
     path("attendance-excel", views.attendance_excel, name="attendance-excel"),
     path(

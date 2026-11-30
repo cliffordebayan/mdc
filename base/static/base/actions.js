@@ -689,55 +689,97 @@ function exportShiftRequests() {
   });
 }
 
-$("#approveShiftRequest").click(function (e) {
-  e.preventDefault();
+var shiftApproveEmailNote = {
+  true: " Each employee will be notified by email.",
+  false: " No emails will be sent.",
+};
 
-  var languageCode = null;
-  getCurrentLanguageCode(function (code) {
-    languageCode = code;
-    var confirmMessage = approveMessages[languageCode];
-    var textMessage = norowMessages[languageCode];
-    ids = [];
-    ids.push($("#selectedShifts").attr("data-ids"));
-    ids = JSON.parse($("#selectedShifts").attr("data-ids"));
+function confirmShiftApproval(text, onConfirm) {
+  Swal.fire({
+    text: text,
+    icon: "success",
+    showCancelButton: true,
+    confirmButtonColor: "#008000",
+    cancelButtonColor: "#d33",
+    confirmButtonText: "Confirm",
+  }).then(function (result) {
+    if (result.isConfirmed) {
+      onConfirm();
+    }
+  });
+}
+
+function postShiftApproval(url, data) {
+  data.csrfmiddlewaretoken = getCookie("csrftoken");
+  $.ajax({
+    type: "POST",
+    url: url,
+    data: data,
+    complete: function () {
+      location.reload(); // Server-side messages show the summary.
+    },
+  });
+}
+
+// Approve the selected rows, with or without email.
+$("#approveShiftRequest, #approveShiftRequestNoEmail").click(function (e) {
+  e.preventDefault();
+  var sendEmail = $(this).data("send-email") === true;
+
+  getCurrentLanguageCode(function (languageCode) {
+    var ids = JSON.parse($("#selectedShifts").attr("data-ids") || "[]");
     if (ids.length === 0) {
       Swal.fire({
-        text: textMessage,
+        text: norowMessages[languageCode],
         icon: "warning",
         confirmButtonText: "Close",
       });
-    } else {
-      // Use SweetAlert for the confirmation dialog
-      Swal.fire({
-        text: confirmMessage,
-        icon: "success",
-        showCancelButton: true,
-        confirmButtonColor: "#008000",
-        cancelButtonColor: "#d33",
-        confirmButtonText: "Confirm",
-      }).then(function (result) {
-        if (result.isConfirmed) {
-          ids = [];
-          ids.push($("#selectedShifts").attr("data-ids"));
-          ids = JSON.parse($("#selectedShifts").attr("data-ids"));
-          $.ajax({
-            type: "POST",
-            url: "/shift-request-bulk-approve",
-            data: {
-              csrfmiddlewaretoken: getCookie("csrftoken"),
-              ids: JSON.stringify(ids),
-            },
-            success: function (response, textStatus, jqXHR) {
-              if (jqXHR.status === 200) {
-                location.reload(); // Reload the current page
-              } else {
-                // console.log("Unexpected HTTP status:", jqXHR.status);
-              }
-            },
-          });
-        }
-      });
+      return;
     }
+    var text = approveMessages[languageCode];
+    if (languageCode === "en") {
+      text += shiftApproveEmailNote[sendEmail];
+    }
+    confirmShiftApproval(text, function () {
+      postShiftApproval("/shift-request-bulk-approve", {
+        ids: JSON.stringify(ids),
+        send_email: sendEmail,
+      });
+    });
+  });
+});
+
+// Approve every pending request matching the current filters (all pages).
+$("#approveAllShiftRequest, #approveAllShiftRequestNoEmail").click(function (e) {
+  e.preventDefault();
+  var sendEmail = $(this).data("send-email") === true;
+  var filters = $("#filterForm").length ? $("#filterForm").serialize() : "";
+  var url = $(this).data("url") + (filters ? "?" + filters : "");
+
+  $.ajax({
+    type: "POST",
+    url: url,
+    data: { csrfmiddlewaretoken: getCookie("csrftoken"), count: 1 },
+    success: function (response) {
+      var count = response.count || 0;
+      if (count === 0) {
+        Swal.fire({
+          text: "There are no pending shift requests you can approve for the current filters.",
+          icon: "info",
+          confirmButtonText: "Close",
+        });
+        return;
+      }
+      confirmShiftApproval(
+        "Approve all " +
+          count +
+          " pending shift request(s) matching the current filters?" +
+          shiftApproveEmailNote[sendEmail],
+        function () {
+          postShiftApproval(url, { send_email: sendEmail });
+        }
+      );
+    },
   });
 });
 

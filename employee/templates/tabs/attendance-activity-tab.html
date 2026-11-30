@@ -1,0 +1,284 @@
+{% load i18n %}
+{% load static %}
+{% comment %}
+  Daily attendance activities of one employee (employee view + own profile).
+  Rows reuse attendance/attendance_activity/daily_activity_row.html so they look
+  and behave exactly like the Attendance Activities page.
+  Everything swaps inside #employeeActivityTab{{ employee.id }}.
+{% endcomment %}
+{% with tab_url=request.path %}
+<div id="employeeActivityTab{{ employee.id }}" class="employee-activity-tab">
+  <style>
+    .oh-daily-activity-thumb {
+      width: 44px;
+      height: 44px;
+      object-fit: cover;
+      border-radius: 6px;
+      cursor: pointer;
+      margin-right: 4px;
+    }
+    .oh-daily-activity-images {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+    }
+    .oh-daily-activity-pair {
+      display: grid;
+      grid-template-columns: auto auto;
+      gap: 2px 8px;
+      font-size: 12px;
+      margin-bottom: 6px;
+    }
+    .oh-daily-activity-location {
+      font-size: 11px;
+      display: block;
+      max-width: 180px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .oh-daily-activity-map {
+      font-size: 11px;
+      white-space: nowrap;
+    }
+  </style>
+
+  <!-- Date range filter + export: one compact row (wraps on narrow screens) -->
+  <form
+    class="employee-activity-toolbar d-flex flex-wrap align-items-center justify-content-end p-2"
+    style="gap: 8px"
+    hx-get="{{ tab_url }}"
+    hx-target="#employeeActivityTab{{ employee.id }}"
+    hx-swap="outerHTML"
+  >
+    <label class="oh-label mb-0" for="activityFrom{{ employee.id }}">{% trans "From" %}</label>
+    <input type="date" class="oh-input" style="width: 160px" id="activityFrom{{ employee.id }}"
+      name="attendance_date_from" value="{{ date_from|date:'Y-m-d' }}" />
+    <label class="oh-label mb-0" for="activityTill{{ employee.id }}">{% trans "To" %}</label>
+    <input type="date" class="oh-input" style="width: 160px" id="activityTill{{ employee.id }}"
+      name="attendance_date_till" value="{{ date_to|date:'Y-m-d' }}" />
+    <button type="submit" class="oh-btn oh-btn--secondary">
+      <ion-icon name="filter" class="mr-1"></ion-icon>{% trans "Filter" %}
+    </button>
+    {% if date_from or date_to %}
+    <button type="button" class="oh-btn oh-btn--light-bkg"
+      hx-get="{{ tab_url }}" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML">
+      {% trans "Clear" %}
+    </button>
+    {% endif %}
+    <button type="button" class="oh-btn oh-btn--secondary" title="{% trans 'Export the current date range to Excel' %}"
+      onclick="employeeActivityExport{{ employee.id }}(event)">
+      <ion-icon name="download-outline" class="mr-1"></ion-icon>{% trans "Export" %}
+    </button>
+  </form>
+
+  <!-- Export: same background job + progress popup as the Attendance Activities page.
+       The server pins the employee; only the dates are sent. -->
+  <form id="employeeActivityExport{{ employee.id }}" class="d-none"
+    data-export-start-url="{% url 'employee-attendance-activity-export-start' employee.id %}"
+    data-export-progress-url="{% url 'attendance-export-progress' 'JOB_ID' %}"
+    data-export-download-url="{% url 'attendance-export-download' 'JOB_ID' %}"
+    data-export-title="{% trans 'Exporting Attendance Activities' %}">
+    {% csrf_token %}
+    <input type="hidden" name="attendance_date_from" value="" />
+    <input type="hidden" name="attendance_date_till" value="" />
+  </form>
+  {% include "attendance/attendance_activity/export_progress_script.html" %}
+
+  {% if data %}
+  <div class="oh-sticky-table">
+    <div class="oh-sticky-table__table">
+      <div class="oh-sticky-table__thead">
+        <div class="oh-sticky-table__tr">
+          <div class="oh-sticky-table__th" style="width: 20px;"></div>
+          <div class="oh-sticky-table__th">{% trans "Employee" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Employee No." %}</div>
+          <div class="oh-sticky-table__th">{% trans "Business Unit" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Branch" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Department" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Payroll Group" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Attendance Date" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Clock In/Out" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Break In/Out" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Lunch In/Out" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Clock Image" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Break Image" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Lunch Image" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Shift" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Shift Schedule" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Late Come" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Early Out" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Work Hours" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Break Hours" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Lunch Hours" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Overtime" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Leave Type" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Leave Days" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Holiday" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Source" %}</div>
+          <div class="oh-sticky-table__th">{% trans "Notes" %}</div>
+          {% if perms.attendance.change_attendanceactivity or perms.attendance.delete_attendanceactivity %}
+          <div class="oh-sticky-table__th oh-sticky-table__right" style="width: 132px;">{% trans "Actions" %}</div>
+          {% endif %}
+        </div>
+      </div>
+      <div class="oh-sticky-table__tbody">
+        {% for row in data %}
+          {% include 'attendance/attendance_activity/daily_activity_row.html' %}
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <!-- Pagination -->
+  <div class="oh-pagination">
+    <span class="oh-pagination__page">
+      {% trans "Page" %} {{ data.number }} {% trans "of" %} {{ data.paginator.num_pages }}.
+    </span>
+    <nav class="oh-pagination__nav">
+      <div class="oh-pagination__input-container me-3">
+        <span class="oh-pagination__label me-1">{% trans "Page" %}</span>
+        <input type="number" name="page" class="oh-pagination__input" value="{{ data.number }}" min="1"
+          hx-get="{{ tab_url }}?{{ pd }}" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML" />
+        <span class="oh-pagination__label">{% trans "of" %} {{ data.paginator.num_pages }}</span>
+      </div>
+      <ul class="oh-pagination__items">
+        {% if data.has_previous %}
+        <li class="oh-pagination__item oh-pagination__item--wide">
+          <a class="oh-pagination__link" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML"
+            hx-get="{{ tab_url }}?{{ pd }}&page=1">{% trans "First" %}</a>
+        </li>
+        <li class="oh-pagination__item oh-pagination__item--wide">
+          <a class="oh-pagination__link" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML"
+            hx-get="{{ tab_url }}?{{ pd }}&page={{ data.previous_page_number }}">{% trans "Previous" %}</a>
+        </li>
+        {% endif %}
+        {% if data.has_next %}
+        <li class="oh-pagination__item oh-pagination__item--wide">
+          <a class="oh-pagination__link" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML"
+            hx-get="{{ tab_url }}?{{ pd }}&page={{ data.next_page_number }}">{% trans "Next" %}</a>
+        </li>
+        <li class="oh-pagination__item oh-pagination__item--wide">
+          <a class="oh-pagination__link" hx-target="#employeeActivityTab{{ employee.id }}" hx-swap="outerHTML"
+            hx-get="{{ tab_url }}?{{ pd }}&page={{ data.paginator.num_pages }}">{% trans "Last" %}</a>
+        </li>
+        {% endif %}
+      </ul>
+    </nav>
+  </div>
+  {% else %}
+  <div class="d-flex justify-content-center align-items-center" style="height: 40vh">
+    <h5 class="oh-404__subtitle">
+      {% if date_from or date_to %}
+        {% trans "No attendance activities found for this date range." %}
+      {% else %}
+        {% trans "No attendance activities found." %}
+      {% endif %}
+    </h5>
+  </div>
+  {% endif %}
+
+  {% if perms.attendance.delete_attendanceactivity %}
+  <!-- Row delete: same endpoint as the Attendance Activities page; reloads this tab afterwards. -->
+  <form id="employeeActivityDelete{{ employee.id }}" class="d-none"
+    hx-post="{% url 'attendance-activity-bulk-delete' %}"
+    hx-confirm="{% trans 'Do you really want to delete this attendance activity?' %}"
+    hx-swap="none"
+    hx-on-htmx-after-request="htmx.ajax('GET', '{{ tab_url }}?{{ pd|escapejs }}', {target: '#employeeActivityTab{{ employee.id }}', swap: 'outerHTML'})">
+    {% csrf_token %}
+    <input type="hidden" name="ids" value="" />
+  </form>
+  {% endif %}
+</div>
+
+{% if perms.attendance.change_attendanceactivity %}
+{# Edit modal used by the row's edit button; defined on the activity list page only. #}
+<div class="oh-modal" id="updateAttendanceActivityModal" role="dialog" aria-labelledby="updateAttendanceActivityModal" aria-hidden="true">
+  <div class="oh-modal__dialog">
+    <div class="oh-modal__dialog-header">
+      <h2 class="oh-modal__dialog-title" id="updateAttendanceActivityModalLabel">{% trans "Edit Attendance" %}</h2>
+      <button type="button" class="oh-modal__close" aria-label="{% trans 'Close' %}" onclick="$(this).closest('.oh-modal').removeClass('oh-modal--show');">
+        <ion-icon name="close-outline"></ion-icon>
+      </button>
+    </div>
+    <div class="oh-modal__dialog-body" id="updateAttendanceActivityModalBody"></div>
+  </div>
+</div>
+{% endif %}
+
+<script>
+  // Row helpers expected by daily_activity_row.html (normally defined by the
+  // Attendance Activities list page).
+  if (typeof window.highlightRow !== "function") {
+    window.highlightRow = function () {};
+  }
+  window.employeeActivityExport{{ employee.id }} = function (event) {
+    var exportForm = document.getElementById("employeeActivityExport{{ employee.id }}");
+    exportForm.querySelector("[name=attendance_date_from]").value =
+      document.getElementById("activityFrom{{ employee.id }}").value;
+    exportForm.querySelector("[name=attendance_date_till]").value =
+      document.getElementById("activityTill{{ employee.id }}").value;
+    return window.attendanceExportJobSubmit(event, exportForm);
+  };
+  window.deleteDailyActivityRow = function (event, activityIdsJson) {
+    event.stopPropagation();
+    var form = document.getElementById("employeeActivityDelete{{ employee.id }}");
+    if (!form) return;
+    form.querySelector("input[name=ids]").value = activityIdsJson;
+    htmx.trigger(form, "submit");
+  };
+  if (typeof window.openImageModal !== "function") {
+    window.openImageModal = function (imageUrl, title, mapUrl) {
+      var existing = document.getElementById("selfie-preview-overlay");
+      if (existing) existing.remove();
+      var overlay = document.createElement("div");
+      overlay.id = "selfie-preview-overlay";
+      overlay.style.cssText =
+        "position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,0.75);display:flex;align-items:center;justify-content:center;";
+      var box = document.createElement("div");
+      box.style.cssText =
+        "background:#fff;border-radius:12px;max-width:90vw;max-height:90vh;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,0.4);display:flex;flex-direction:column;";
+      var header = document.createElement("div");
+      header.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid #e5e7eb;";
+      var heading = document.createElement("span");
+      heading.style.cssText = "font-weight:600;font-size:15px;";
+      heading.textContent = title;
+      var close = document.createElement("button");
+      close.style.cssText = "background:none;border:none;cursor:pointer;font-size:22px;line-height:1;color:#6b7280;";
+      close.innerHTML = "&times;";
+      close.onclick = function () { overlay.remove(); };
+      header.appendChild(heading);
+      header.appendChild(close);
+      var body = document.createElement("div");
+      body.style.cssText = "padding:16px;overflow:auto;text-align:center;";
+      var img = document.createElement("img");
+      img.src = imageUrl;
+      img.alt = title;
+      img.style.cssText = "max-width:100%;max-height:75vh;border-radius:8px;display:block;margin:auto;";
+      body.appendChild(img);
+      box.appendChild(header);
+      box.appendChild(body);
+      if (mapUrl) {
+        var footer = document.createElement("div");
+        footer.style.cssText = "padding:12px 16px;border-top:1px solid #e5e7eb;text-align:center;";
+        var link = document.createElement("a");
+        link.href = mapUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.style.cssText =
+          "display:inline-flex;align-items:center;gap:6px;padding:8px 16px;background:#4285f4;color:#fff;border-radius:6px;text-decoration:none;font-size:14px;font-weight:500;";
+        link.innerHTML = '<ion-icon name="map-outline"></ion-icon> {% trans "View on Map" %}';
+        footer.appendChild(link);
+        box.appendChild(footer);
+      }
+      overlay.appendChild(box);
+      overlay.addEventListener("click", function (e) {
+        if (e.target === overlay) overlay.remove();
+      });
+      document.body.appendChild(overlay);
+    };
+  }
+</script>
+{% endwith %}

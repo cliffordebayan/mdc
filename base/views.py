@@ -5189,23 +5189,14 @@ def shift_request_view(request):
             | Q(pk=legacy_portal_request_id)
         )
 
-    requests_ids = json.dumps(
-        [
-            instance.id
-            for instance in paginator_qry(
-                shift_requests, request.GET.get("page")
-            ).object_list
-        ]
-    )
-    allocated_ids = json.dumps(
-        [
-            instance.id
-            for instance in paginator_qry(
-                allocated_shift_requests, request.GET.get("page")
-            ).object_list
-        ]
-    )
     f = ShiftRequestFilter(request.GET, queryset=shift_requests)
+    page = request.GET.get("page")
+    data_page = paginator_qry(f.qs, page)
+    allocated_page = paginator_qry(allocated_shift_requests, page)
+    requests_ids = json.dumps([instance.id for instance in data_page.object_list])
+    allocated_ids = json.dumps(
+        [instance.id for instance in allocated_page.object_list]
+    )
     data_dict = parse_qs(previous_data)
     get_key_instances(ShiftRequest, data_dict)
     form = ShiftRequestForm()
@@ -5220,10 +5211,8 @@ def shift_request_view(request):
         request,
         "shift_request/shift_request_view.html",
         {
-            "allocated_data": paginator_qry(
-                allocated_shift_requests, request.GET.get("page")
-            ),
-            "data": paginator_qry(f.qs, request.GET.get("page")),
+            "allocated_data": allocated_page,
+            "data": data_page,
             "shift_request_approval_employee_id": getattr(employee, "pk", None),
             "shift_request_approval_employee_ids": employee_ids,
             "f": f,
@@ -5259,20 +5248,14 @@ def shift_request_export(request):
     )
 
 
-@login_required
-def shift_request_search(request):
+def _shift_request_search_querysets(request):
     """
-    This method is used search shift request by employee and also used to filter shift request.
+    Build the (shift_requests, allocated_shift_requests) querysets that the
+    shift request list shows for the current user and GET filters.
+    Shared by the search view and the "approve all pending" action so both
+    always operate on exactly the same set of requests.
     """
-
     employee = Employee.objects.filter(employee_user_id=request.user).first()
-    employee_ids = list(
-        Employee.objects.filter(employee_user_id=request.user).values_list(
-            "pk", flat=True
-        )
-    )
-    previous_data = request.GET.urlencode()
-    field = request.GET.get("field")
     f = ShiftRequestFilter(request.GET)
     f = sortby(request, f.qs, "sortby")
     shift_requests = filtersubordinates(
@@ -5289,8 +5272,7 @@ def shift_request_search(request):
         reporting_manager_id__employee_user_id=request.user,
         reallocate_to__isnull=True,
     )
-    shift_requests = shift_requests | portal_shift_requests
-    shift_requests = shift_requests.distinct()
+    shift_requests = (shift_requests | portal_shift_requests).distinct()
 
     allocated_shift_requests = filtersubordinates(
         request, f.filter(reallocate_to__isnull=False), "base.add_shiftrequest"
@@ -5299,72 +5281,59 @@ def shift_request_search(request):
         allocated_shift_requests = allocated_shift_requests | f.filter(
             Q(reallocate_to=employee) | Q(employee_id=employee)
         )
+    return shift_requests, allocated_shift_requests
 
-    requests_ids = json.dumps(
-        [
-            instance.id
-            for instance in paginator_qry(
-                shift_requests, request.GET.get("page")
-            ).object_list
-        ]
-    )
 
-    allocated_ids = json.dumps(
-        [
-            instance.id
-            for instance in paginator_qry(
-                allocated_shift_requests, request.GET.get("page")
-            ).object_list
-        ]
+@login_required
+def shift_request_search(request):
+    """
+    This method is used search shift request by employee and also used to filter shift request.
+    """
+
+    field = request.GET.get("field")
+    page = request.GET.get("page")
+    query = request.GET.copy()
+    if not field:
+        # Drop "page" so pagination links don't accumulate "page=1&page=2".
+        # Group-by keeps it: its per-group links must preserve the outer page.
+        query.pop("page", None)
+    previous_data = query.urlencode()
+    shift_requests, allocated_shift_requests = _shift_request_search_querysets(
+        request
     )
 
     data_dict = parse_qs(previous_data)
     template = "shift_request/htmx/requests.html"
     if field != "" and field is not None:
-        shift_requests = group_by_queryset(
-            shift_requests, field, request.GET.get("page"), "page"
-        )
+        # group_by_queryset already returns a paginated Page of groups.
+        shift_requests = group_by_queryset(shift_requests, field, page, "page")
         allocated_shift_requests = group_by_queryset(
-            allocated_shift_requests, field, request.GET.get("page"), "page"
-        )
-        shift_list_values = [entry["list"] for entry in shift_requests]
-        allocated_list_values = [entry["list"] for entry in allocated_shift_requests]
-        shift_id_list = []
-        allocated_id_list = []
-
-        for value in shift_list_values:
-            for instance in value.object_list:
-                shift_id_list.append(instance.id)
-
-        for value in allocated_list_values:
-            for instance in value.object_list:
-                allocated_id_list.append(instance.id)
-
-        requests_ids = json.dumps(list(shift_id_list))
-        allocated_ids = json.dumps(list(allocated_id_list))
-        template = "shift_request/htmx/group_by.html"
-
-    else:
-        shift_requests = paginator_qry(shift_requests, request.GET.get("page"))
-        allocated_shift_requests = paginator_qry(
-            allocated_shift_requests, request.GET.get("page")
+            allocated_shift_requests, field, page, "page"
         )
         requests_ids = json.dumps(
             [
                 instance.id
-                for instance in paginator_qry(
-                    shift_requests, request.GET.get("page")
-                ).object_list
+                for entry in shift_requests
+                for instance in entry["list"].object_list
             ]
         )
-
         allocated_ids = json.dumps(
             [
                 instance.id
-                for instance in paginator_qry(
-                    allocated_shift_requests, request.GET.get("page")
-                ).object_list
+                for entry in allocated_shift_requests
+                for instance in entry["list"].object_list
             ]
+        )
+        template = "shift_request/htmx/group_by.html"
+    else:
+        # Paginate exactly once; re-paginating a Page collapses it to 1 page.
+        shift_requests = paginator_qry(shift_requests, page)
+        allocated_shift_requests = paginator_qry(allocated_shift_requests, page)
+        requests_ids = json.dumps(
+            [instance.id for instance in shift_requests.object_list]
+        )
+        allocated_ids = json.dumps(
+            [instance.id for instance in allocated_shift_requests.object_list]
         )
 
     get_key_instances(ShiftRequest, data_dict)
@@ -5373,7 +5342,7 @@ def shift_request_search(request):
         template,
         {
             "allocated_data": allocated_shift_requests,
-            "data": paginator_qry(shift_requests, request.GET.get("page")),
+            "data": shift_requests,
             "pd": previous_data,
             "filter_dict": data_dict,
             "requests_ids": requests_ids,
@@ -5743,8 +5712,23 @@ def shift_request_approve(request, id):
         messages.error(request, _("Shift request not found."))
         return HorillaRedirect(request)
 
+    # Single approvals keep their original behaviour: only portal requests
+    # get a decision email.
+    ok, error = _approve_shift_request(
+        request,
+        shift_request,
+        send_email=shift_request.request_source == "portal",
+    )
+    if ok:
+        messages.success(request, _("Shift has been approved."))
+    else:
+        messages.error(request, error)
+    return HorillaRedirect(request)
+
+
+def _can_approve_shift_request(request, shift_request):
     user = request.user
-    if not (
+    return bool(
         is_reportingmanger(request, shift_request)
         or user.has_perm("approve_shiftrequest")
         or user.has_perm("change_shiftrequest")
@@ -5756,31 +5740,101 @@ def shift_request_approve(request, id):
                 pk=shift_request.reporting_manager_id_id,
             ).exists()
         )
+    )
+
+
+def _send_shift_request_decision_email(request, shift_request):
+    """
+    Email the employee about the decision on a regular (non-portal) shift
+    request. Returns True when the mail was sent. Never raises.
+    """
+    from attendance.views.portal import _portal_employee_preferred_email
+
+    employee = shift_request.employee_id
+    employee_email = _portal_employee_preferred_email(employee)
+    if not employee_email:
+        return False
+
+    status_display = "Approved" if shift_request.approved else "Rejected"
+    review_url = request.build_absolute_uri(
+        reverse("shift-request-view") + f"?shift_request_id={shift_request.pk}"
+    )
+    if shift_request.is_permanent_shift or not shift_request.requested_till:
+        period = f"From {shift_request.requested_date:%B %d, %Y} (permanent)"
+    else:
+        period = (
+            f"{shift_request.requested_date:%B %d, %Y} - "
+            f"{shift_request.requested_till:%B %d, %Y}"
+        )
+    body = "\n".join(
+        [
+            f"Hello {employee.get_full_name()},",
+            "",
+            f"Your shift request was {status_display.lower()}.",
+            "",
+            f"Shift: {shift_request.shift_id}",
+            f"Period: {period}",
+            f"Reason: {shift_request.description or 'None'}",
+            "",
+            f"View request: {review_url}",
+            "",
+            "Thank you.",
+        ]
+    )
+    try:
+        email_backend = ConfiguredEmailBackend()
+        from_email = (
+            email_backend.dynamic_from_email_with_display_name
+            or getattr(settings, "DEFAULT_FROM_EMAIL", None)
+            or "no-reply@example.com"
+        )
+        email = EmailMessage(
+            subject=f"Shift Request {status_display} - {employee.get_full_name()}",
+            body=body,
+            from_email=from_email,
+            to=[employee_email],
+            connection=email_backend,
+        )
+        return email.send() == 1
+    except Exception:
+        logger.exception(
+            "Failed to send shift request decision email for request %s",
+            shift_request.pk,
+        )
+        return False
+
+
+def _approve_shift_request(request, shift_request, send_email=False):
+    """
+    Approve one shift request (portal or regular). Shared by the single,
+    bulk and approve-all actions.
+
+    Returns (ok, error_message). When send_email is True the employee is
+    emailed after the approval is saved; an email failure never undoes it.
+    """
+    user = request.user
+    if not _can_approve_shift_request(request, shift_request):
+        return False, _("You don't have permission")
+
+    if shift_request.approved or shift_request.canceled:
+        if shift_request.request_source == "portal":
+            return False, _("This portal shift request has already been decided.")
+        if shift_request.approved:
+            return False, _("This shift request is already approved.")
+
+    if (
+        shift_request.request_source != "portal"
+        and shift_request.is_any_request_exists()
     ):
-        messages.error(request, _("You don't have permission"))
-        return HorillaRedirect(request)
+        return False, _(
+            "An approved shift request already exists during this time period."
+        )
 
     approver = (
         shift_request.reporting_manager_id
         if shift_request.request_source == "portal"
         else user.employee_get
     )
-
-    if shift_request.request_source == "portal" and (
-        shift_request.approved or shift_request.canceled
-    ):
-        messages.error(request, _("This portal shift request has already been decided."))
-        return HorillaRedirect(request)
-
-    if (
-        shift_request.request_source != "portal"
-        and shift_request.is_any_request_exists()
-    ):
-        messages.error(
-            request,
-            _("An approved shift request already exists during this time period."),
-        )
-        return HorillaRedirect(request)
 
     if shift_request.request_source == "portal":
         from attendance.views.portal import get_real_now, synchronize_portal_attendance_shift
@@ -5814,7 +5868,6 @@ def shift_request_approve(request, id):
         )
 
     shift_request.save()
-    messages.success(request, _("Shift has been approved."))
 
     recipients = [shift_request.employee_id.employee_user_id]
     if shift_request.reallocate_to:
@@ -5833,18 +5886,23 @@ def shift_request_approve(request, id):
             icon="checkmark",
         )
 
-    if shift_request.request_source == "portal":
+    if send_email:
         try:
-            from attendance.views.portal import _send_portal_shift_change_decision_email
+            if shift_request.request_source == "portal":
+                from attendance.views.portal import (
+                    _send_portal_shift_change_decision_email,
+                )
 
-            _send_portal_shift_change_decision_email(request, shift_request)
+                _send_portal_shift_change_decision_email(request, shift_request)
+            else:
+                _send_shift_request_decision_email(request, shift_request)
         except Exception:
             logger.exception(
-                "Portal shift change approval decision email failed for request %s",
+                "Shift request approval decision email failed for request %s",
                 shift_request.pk,
             )
 
-    return HorillaRedirect(request)
+    return True, None
 
 
 @login_required
@@ -5882,51 +5940,106 @@ def shift_allocation_request_approve(request, id):
         return HorillaRedirect(request)
 
 
+def _bulk_approve_shift_requests(request, shift_requests, send_email):
+    """
+    Approve each request in turn. Returns (approved_count, skipped_count).
+    Each approval runs in its own transaction so one failure can't leave a
+    half-applied request or block the rest.
+    """
+    approved = skipped = 0
+    for shift_request in shift_requests:
+        try:
+            with transaction.atomic():
+                ok, _error = _approve_shift_request(
+                    request, shift_request, send_email=send_email
+                )
+        except Exception:
+            logger.exception("Bulk approval failed for shift request %s", shift_request.pk)
+            ok = False
+        if ok:
+            approved += 1
+        else:
+            skipped += 1
+    return approved, skipped
+
+
+def _bulk_approve_message(request, approved, skipped, send_email):
+    if approved:
+        message = _("%(count)s shift request(s) approved.") % {"count": approved}
+        if send_email:
+            message += " " + _("Employees have been emailed.")
+        messages.success(request, message)
+    if skipped:
+        messages.warning(
+            request,
+            _(
+                "%(count)s request(s) were skipped (already decided, overlapping "
+                "an approved request, or not permitted)."
+            )
+            % {"count": skipped},
+        )
+    if not approved and not skipped:
+        messages.info(request, _("There are no pending shift requests to approve."))
+
+
+def _truthy(value):
+    return str(value).lower() in ("1", "true", "yes", "on")
+
+
 @login_required
 @require_http_methods(["POST"])
-@manager_can_enter("base.change_shiftrequest")
 def shift_request_bulk_approve(request):
     """
-    This method is used to approve a bunch of shift request
+    Approve the selected shift requests.
+    POST: ids (JSON list), send_email ("true"/"false", default false).
+    Permission is checked per request in _approve_shift_request.
     """
-    ids = request.POST["ids"]
-    ids = json.loads(ids)
-    result = False
-    for id in ids:
-        shift_request = ShiftRequest.objects.get(id=id)
-        if (
-            is_reportingmanger(request, shift_request)
-            or request.user.has_perm("approve_shiftrequest")
-            or request.user.has_perm("change_shiftrequest")
-            and not shift_request.approved
-        ):
-            """
-            here the request will be approved, can send mail right here
-            """
-            shift_request.approved = True
-            shift_request.canceled = False
+    try:
+        ids = [int(pk) for pk in json.loads(request.POST.get("ids", "[]"))]
+    except (TypeError, ValueError):
+        return JsonResponse({"result": False, "error": "Invalid ids"}, status=400)
+    send_email = _truthy(request.POST.get("send_email"))
+    shift_requests = ShiftRequest._base_manager.filter(pk__in=ids).select_related(
+        "employee_id", "reporting_manager_id", "reallocate_to", "shift_id"
+    )
+    approved, skipped = _bulk_approve_shift_requests(
+        request, shift_requests, send_email
+    )
+    _bulk_approve_message(request, approved, skipped, send_email)
+    return JsonResponse({"result": True, "approved": approved, "skipped": skipped})
 
-            if shift_request.reallocate_to:
-                _assign_employee_shift(
-                    shift_request.reallocate_to, shift_request.previous_shift_id
-                )
 
-            _assign_employee_shift(shift_request.employee_id, shift_request.shift_id)
-            shift_request.save()
-            messages.success(request, _("Shifts have been approved."))
-            notify.send(
-                request.user.employee_get,
-                recipient=shift_request.employee_id.employee_user_id,
-                verb="Your shift request has been approved.",
-                verb_ar="تمت الموافقة على طلبك للوردية.",
-                verb_de="Ihr Schichtantrag wurde genehmigt.",
-                verb_es="Se ha aprobado su solicitud de turno.",
-                verb_fr="Votre demande de quart a été approuvée.",
-                redirect=reverse("shift-request-view") + f"?id={shift_request.id}",
-                icon="checkmark",
-            )
-        result = True
-    return JsonResponse({"result": result})
+@login_required
+@require_http_methods(["POST"])
+def shift_request_approve_all(request):
+    """
+    Approve every pending shift request matching the current list filters,
+    across all pages (Shift Requests tab only).
+    The filters arrive in the querystring, exactly as the list view gets them.
+    POST: send_email ("true"/"false"), count ("1" = only return how many
+    would be approved, without approving anything).
+    """
+    shift_requests, _allocated = _shift_request_search_querysets(request)
+    pending = ShiftRequest._base_manager.filter(
+        pk__in=shift_requests.values("pk"),
+        approved=False,
+        canceled=False,
+        employee_id__is_active=True,
+    ).select_related("employee_id", "reporting_manager_id", "reallocate_to", "shift_id")
+    # Leave out requests this user can't approve (e.g. their own) so the
+    # confirm dialog's count matches what will actually be approved.
+    approvable = [
+        shift_request
+        for shift_request in pending.order_by("requested_date", "pk")
+        if _can_approve_shift_request(request, shift_request)
+    ]
+    if _truthy(request.POST.get("count")):
+        return JsonResponse({"count": len(approvable)})
+
+    send_email = _truthy(request.POST.get("send_email"))
+    approved, skipped = _bulk_approve_shift_requests(request, approvable, send_email)
+    _bulk_approve_message(request, approved, skipped, send_email)
+    return JsonResponse({"result": True, "approved": approved, "skipped": skipped})
 
 
 @login_required

@@ -799,6 +799,11 @@ urlpatterns = [
         name="shift-request-bulk-approve",
     ),
     path(
+        "shift-request-approve-all",
+        views.shift_request_approve_all,
+        name="shift-request-approve-all",
+    ),
+    path(
         "shift-request-delete/<int:id>/",
         views.shift_request_delete,
         name="shift-request-delete",

@@ -12675,3 +12675,390 @@ class ForgottenClockOutTests(TestCase):
                 employee_id=self.employee, clock_out__isnull=True
             ).exists()
         )
+
+
+class ShiftRequestListApprovalTests(TestCase):
+    """Pagination and bulk / approve-all actions on the shift request list."""
+
+    def setUp(self):
+        _thread_locals.request = None
+        self.admin_user = User.objects.create_user(
+            username="shift-list-admin",
+            email="shift-list-admin@example.com",
+            password="test",
+        )
+        self.admin_user.is_superuser = True
+        self.admin_user.is_staff = True
+        self.admin_user.save()
+        self.admin = Employee.objects.create(
+            employee_no="SR-ADMIN",
+            employee_user_id=self.admin_user,
+            employee_first_name="List",
+            employee_last_name="Admin",
+            email="shift-list-admin@example.com",
+            phone="0000000101",
+        )
+        self.employee = Employee.objects.create(
+            employee_no="SR-EMP-1",
+            employee_first_name="Alpha",
+            employee_last_name="Worker",
+            email="alpha-worker@example.com",
+            phone="0000000102",
+        )
+        self.other_employee = Employee.objects.create(
+            employee_no="SR-EMP-2",
+            employee_first_name="Beta",
+            employee_last_name="Worker",
+            email="beta-worker@example.com",
+            phone="0000000103",
+        )
+        self.shift = EmployeeShift.objects.create(employee_shift="List Shift")
+        self.monday = EmployeeShiftDay.objects.get_or_create(day="monday")[0]
+        self.client.force_login(self.admin_user)
+
+    def tearDown(self):
+        # The middleware leaves the last request in thread locals; clear it so
+        # later tests don't stamp created_by with this (rolled back) user.
+        _thread_locals.request = None
+
+    def _request(self, employee=None, offset=0, **overrides):
+        start = date(2030, 1, 1) + timedelta(days=offset * 3)
+        values = {
+            "employee_id": employee or self.employee,
+            "shift_id": self.shift,
+            "previous_shift_id": self.shift,
+            "requested_date": start,
+            "requested_till": start + timedelta(days=1),
+            "is_permanent_shift": False,
+            "description": f"Request {offset}",
+        }
+        values.update(overrides)
+        return ShiftRequest.objects.create(**values)
+
+    def _portal_request(self):
+        EmployeeWorkInformation.objects.update_or_create(
+            employee_id=self.employee,
+            defaults={"shift_id": self.shift, "reporting_manager_id": self.admin},
+        )
+        return ShiftRequest.objects.create(
+            employee_id=self.employee,
+            shift_id=self.shift,
+            previous_shift_id=self.shift,
+            requested_date=date(2030, 6, 3),
+            is_permanent_shift=True,
+            description="Portal request",
+            request_source="portal",
+            requested_day=self.monday,
+            requested_start_time=time(7, 30),
+            requested_end_time=time(16, 30),
+            requested_minimum_working_hour="09:00",
+            reporting_manager_id=self.admin,
+        )
+
+    @patch("base.methods.get_pagination", return_value=2)
+    def test_search_page_two_keeps_real_page_count(self, _pagination):
+        for offset in range(5):
+            self._request(offset=offset)
+
+        response = self.client.get(reverse("shift-request-search"), {"page": 2})
+
+        self.assertEqual(response.status_code, 200)
+        data = response.context["data"]
+        self.assertEqual(data.number, 2)
+        self.assertEqual(data.paginator.num_pages, 3)
+        self.assertTrue(data.has_next())
+        self.assertEqual(len(json.loads(response.context["requests_ids"])), 2)
+        self.assertNotIn("page=", response.context["pd"])
+
+    @patch("base.views._send_shift_request_decision_email")
+    def test_bulk_approve_without_email(self, send_email_mock):
+        first = self._request(offset=0)
+        second = self._request(offset=1)
+
+        response = self.client.post(
+            reverse("shift-request-bulk-approve"),
+            {"ids": json.dumps([first.pk, second.pk]), "send_email": "false"},
+        )
+
+        self.assertEqual(response.json()["approved"], 2)
+        first.refresh_from_db()
+        second.refresh_from_db()
+        self.assertTrue(first.approved and second.approved)
+        send_email_mock.assert_not_called()
+
+    @patch("attendance.views.portal.synchronize_portal_attendance_shift")
+    @patch("attendance.views.portal._send_portal_shift_change_decision_email")
+    @patch("base.views._send_shift_request_decision_email")
+    def test_bulk_approve_with_email_covers_portal_and_regular(
+        self, regular_email_mock, portal_email_mock, _sync_mock
+    ):
+        regular = self._request(offset=0)
+        portal = self._portal_request()
+
+        response = self.client.post(
+            reverse("shift-request-bulk-approve"),
+            {"ids": json.dumps([regular.pk, portal.pk]), "send_email": "true"},
+        )
+
+        self.assertEqual(response.json()["approved"], 2)
+        regular_email_mock.assert_called_once()
+        portal_email_mock.assert_called_once()
+        portal.refresh_from_db()
+        self.assertTrue(portal.approved)
+
+    @patch("base.views._send_shift_request_decision_email")
+    def test_approve_all_respects_filters_and_skips_decided(self, send_email_mock):
+        pending_a = self._request(offset=0)
+        pending_b = self._request(offset=1)
+        already = self._request(offset=2, approved=True)
+        other = self._request(employee=self.other_employee, offset=3)
+        url = reverse("shift-request-approve-all") + f"?employee_id={self.employee.pk}"
+
+        count_response = self.client.post(url, {"count": "1"})
+        self.assertEqual(count_response.json()["count"], 2)
+        pending_a.refresh_from_db()
+        self.assertFalse(pending_a.approved)
+
+        response = self.client.post(url, {"send_email": "true"})
+
+        self.assertEqual(response.json()["approved"], 2)
+        for shift_request in (pending_a, pending_b, already, other):
+            shift_request.refresh_from_db()
+        self.assertTrue(pending_a.approved and pending_b.approved)
+        self.assertFalse(other.approved)
+        self.assertEqual(send_email_mock.call_count, 2)
+
+    @patch("base.views.EmailMessage")
+    @patch("base.views.ConfiguredEmailBackend")
+    def test_regular_decision_email_goes_to_employee(self, backend_cls, message_cls):
+        from base.views import _send_shift_request_decision_email
+
+        backend_cls.return_value.dynamic_from_email_with_display_name = "HR <hr@x.com>"
+        message_cls.return_value.send.return_value = 1
+        shift_request = self._request(offset=0, approved=True)
+
+        sent = _send_shift_request_decision_email(
+            RequestFactory().post("/"), shift_request
+        )
+
+        self.assertTrue(sent)
+        kwargs = message_cls.call_args.kwargs
+        self.assertIn("Approved", kwargs["subject"])
+        self.assertIn("List Shift", kwargs["body"])
+
+
+class EmployeeAttendanceActivityTabTests(TestCase):
+    """The Attendance Activities tab on the employee view and own profile."""
+
+    def setUp(self):
+        _thread_locals.request = None
+        self.manager_user = User.objects.create_user(
+            username="activity-tab-manager", password="test"
+        )
+        self.manager = Employee.objects.create(
+            employee_no="AT-MGR",
+            employee_user_id=self.manager_user,
+            employee_first_name="Tab",
+            employee_last_name="Manager",
+            email="activity-tab-manager@example.com",
+            phone="0000000201",
+        )
+        self.employee_user = User.objects.create_user(
+            username="activity-tab-employee", password="test"
+        )
+        self.employee = Employee.objects.create(
+            employee_no="AT-EMP",
+            employee_user_id=self.employee_user,
+            employee_first_name="Tab",
+            employee_last_name="Employee",
+            email="activity-tab-employee@example.com",
+            phone="0000000202",
+        )
+        EmployeeWorkInformation.objects.update_or_create(
+            employee_id=self.employee,
+            defaults={"reporting_manager_id": self.manager},
+        )
+        self.other_user = User.objects.create_user(
+            username="activity-tab-other", password="test"
+        )
+        self.other = Employee.objects.create(
+            employee_no="AT-OTHER",
+            employee_user_id=self.other_user,
+            employee_first_name="Other",
+            employee_last_name="Person",
+            email="activity-tab-other@example.com",
+            phone="0000000203",
+        )
+        self.shift_day = EmployeeShiftDay.objects.get_or_create(day="monday")[0]
+        self._activity(self.employee, date(2026, 11, 2))
+        self._activity(self.employee, date(2026, 11, 9))
+        self._activity(self.other, date(2026, 11, 2))
+        self.url = reverse("employee-attendance-activity-tab", args=[self.employee.pk])
+        self.hx = {"HTTP_HX_REQUEST": "true"}
+
+    def tearDown(self):
+        _thread_locals.request = None
+
+    def _activity(self, employee, day):
+        return AttendanceActivity.objects.create(
+            employee_id=employee,
+            attendance_date=day,
+            shift_day=self.shift_day,
+            clock_in_date=day,
+            clock_in=time(8, 0),
+            clock_out_date=day,
+            clock_out=time(17, 0),
+            activity_type="work",
+        )
+
+    def _row_dates(self, response):
+        return [row.attendance_date for row in response.context["data"]]
+
+    def test_employee_sees_own_activities_only(self):
+        self.client.force_login(self.employee_user)
+        response = self.client.get(self.url, **self.hx)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            self._row_dates(response), [date(2026, 11, 9), date(2026, 11, 2)]
+        )
+        self.assertTrue(
+            all(row.employee.pk == self.employee.pk for row in response.context["data"])
+        )
+
+    def test_reporting_manager_can_view(self):
+        self.client.force_login(self.manager_user)
+        response = self.client.get(self.url, **self.hx)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(self._row_dates(response)), 2)
+
+    def test_unrelated_user_is_refused(self):
+        self.client.force_login(self.other_user)
+        response = self.client.get(self.url, **self.hx)
+        self.assertNotEqual(response.status_code, 200)
+
+    def test_date_range_filter_narrows_rows(self):
+        self.client.force_login(self.employee_user)
+        response = self.client.get(
+            self.url,
+            {"attendance_date_from": "2026-11-05", "attendance_date_till": "2026-11-30"},
+            **self.hx,
+        )
+        self.assertEqual(self._row_dates(response), [date(2026, 11, 9)])
+
+    def test_tab_pages_by_fifteen_rows(self):
+        for offset in range(20):
+            self._activity(self.employee, date(2026, 10, 1) + timedelta(days=offset))
+        self.client.force_login(self.employee_user)
+
+        first = self.client.get(self.url, **self.hx)
+        second = self.client.get(self.url, {"page": 2}, **self.hx)
+
+        # 20 new days + the 2 from setUp = 22 rows -> 15 + 7.
+        self.assertEqual(len(first.context["data"].object_list), 15)
+        self.assertEqual(first.context["data"].paginator.num_pages, 2)
+        self.assertEqual(len(second.context["data"].object_list), 7)
+
+    def test_toolbar_is_one_row_with_export(self):
+        self.client.force_login(self.employee_user)
+        html = self.client.get(self.url, **self.hx).content.decode()
+
+        toolbar_start = html.index('class="employee-activity-toolbar d-flex')
+        toolbar_end = html.index("</form>", toolbar_start)
+        toolbar = html[toolbar_start:toolbar_end]
+        self.assertIn('name="attendance_date_from"', toolbar)
+        self.assertIn('name="attendance_date_till"', toolbar)
+        self.assertIn("Export", toolbar)
+        self.assertIn(
+            reverse("employee-attendance-activity-export-start", args=[self.employee.pk]),
+            html,
+        )
+
+    @patch("attendance.views.views._start_attendance_export_job")
+    def test_export_pins_employee_and_dates(self, start_job):
+        from attendance.views.views import (
+            _write_attendance_activity_export_workbook,
+        )
+
+        start_job.return_value = HttpResponse("{}")
+        url = reverse("employee-attendance-activity-export-start", args=[self.employee.pk])
+        self.client.force_login(self.manager_user)
+
+        response = self.client.post(
+            url,
+            {
+                "employee_id": self.other.pk,  # tampering must be ignored
+                "attendance_date_from": "2026-11-01",
+                "attendance_date_till": "2026-11-30",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        args, kwargs = start_job.call_args
+        self.assertIs(args[2], _write_attendance_activity_export_workbook)
+        self.assertEqual(
+            kwargs["data"],
+            {
+                "employee_id": str(self.employee.pk),
+                "attendance_date_from": "2026-11-01",
+                "attendance_date_till": "2026-11-30",
+            },
+        )
+
+    @patch("attendance.views.views._start_attendance_export_job")
+    def test_export_refused_for_unrelated_user(self, start_job):
+        self.client.force_login(self.other_user)
+        response = self.client.post(
+            reverse("employee-attendance-activity-export-start", args=[self.employee.pk])
+        )
+        self.assertNotEqual(response.status_code, 200)
+        start_job.assert_not_called()
+
+    def test_export_writes_only_that_employees_rows(self):
+        from io import BytesIO
+
+        from attendance.views.views import (
+            _export_request_from_data,
+            _write_attendance_activity_export_workbook,
+        )
+
+        export_request = _export_request_from_data(
+            self.employee_user, {"employee_id": str(self.employee.pk)}
+        )
+        output = BytesIO()
+        _write_attendance_activity_export_workbook(export_request, output)
+        output.seek(0)
+        sheet_text = "\n".join(
+            str(cell.value)
+            for row in load_workbook(output).worksheets[0].iter_rows()
+            for cell in row
+            if cell.value is not None
+        )
+        self.assertIn("AT-EMP", sheet_text)
+        self.assertNotIn("AT-OTHER", sheet_text)
+
+    def test_attendance_activities_is_first_active_tab(self):
+        employee_tab = render_to_string(
+            "tabs/attendance-tab.html", {"employee_id": self.employee.pk}
+        )
+        profile_tab = render_to_string(
+            "tabs/profile-attendance-tab.html", {"employee_id": self.employee.pk}
+        )
+        for html, target in (
+            (employee_tab, "#attendance_tab_activity"),
+            (profile_tab, "#profile_attendance_tab_activity"),
+        ):
+            first_li = html.index('<li class="oh-tabs__tab')
+            self.assertEqual(
+                first_li,
+                html.index(
+                    f'<li class="oh-tabs__tab oh-tabs__tab--active" data-target="{target}"'
+                ),
+            )
+            self.assertEqual(html.count("oh-tabs__tab oh-tabs__tab--active"), 1)
+            self.assertIn(f'id="{target[1:]}"', html)
+            self.assertIn(self.url, html)
+        self.assertLess(
+            employee_tab.index("Attendance Activities"),
+            employee_tab.index("Requested Attendances"),
+        )

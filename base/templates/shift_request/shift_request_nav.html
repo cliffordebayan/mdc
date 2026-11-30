@@ -297,7 +297,41 @@
                     href="#"
                     class="oh-dropdown__link"
                     id="approveShiftRequest"
-                    >{% trans "Approve Requests" %}</a
+                    data-send-email="true"
+                    title="{% trans 'Approve the selected requests and email each employee' %}"
+                    >{% trans "Approve Selected (with email)" %}</a
+                  >
+                </li>
+                <li class="oh-dropdown__item">
+                  <a
+                    href="#"
+                    class="oh-dropdown__link"
+                    id="approveShiftRequestNoEmail"
+                    data-send-email="false"
+                    title="{% trans 'Approve the selected requests without sending emails' %}"
+                    >{% trans "Approve Selected (without email)" %}</a
+                  >
+                </li>
+                <li class="oh-dropdown__item">
+                  <a
+                    href="#"
+                    class="oh-dropdown__link"
+                    id="approveAllShiftRequest"
+                    data-send-email="true"
+                    data-url="{% url 'shift-request-approve-all' %}"
+                    title="{% trans 'Approve every pending request matching the current filters, on all pages, and email each employee' %}"
+                    >{% trans "Approve All Pending (with email)" %}</a
+                  >
+                </li>
+                <li class="oh-dropdown__item">
+                  <a
+                    href="#"
+                    class="oh-dropdown__link"
+                    id="approveAllShiftRequestNoEmail"
+                    data-send-email="false"
+                    data-url="{% url 'shift-request-approve-all' %}"
+                    title="{% trans 'Approve every pending request matching the current filters, on all pages, without sending emails' %}"
+                    >{% trans "Approve All Pending (without email)" %}</a
                   >
                 </li>
                 {% endif %} {% if perms.base.change_shiftrequest or request.user|is_reportingmanager %}

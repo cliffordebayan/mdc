@@ -49,7 +49,7 @@ from django.http import (
     JsonResponse,
     QueryDict,
 )
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.template.loader import render_to_string
 from django.templatetags.static import static
 from django.urls import reverse
@@ -3884,9 +3884,14 @@ def _export_post_data(request):
     }
 
 
-def _start_attendance_export_job(request, filename, writer):
+def _start_attendance_export_job(request, filename, writer, data=None):
+    """
+    Start a background export. `data` overrides the POST body as the export
+    filters (used when the server must pin filters, e.g. one employee).
+    """
     user_id = request.user.id
-    data = _export_post_data(request)
+    if data is None:
+        data = _export_post_data(request)
     session = {"selected_company": request.session.get("selected_company")}
     job_id = create_export_job(user_id, filename)
 
@@ -4054,6 +4059,7 @@ def profile_attendance_tab(request):
     employee_attendances = employee.employee_attendances.all()
     attendances_ids = json.dumps([instance.id for instance in employee_attendances])
     context = {
+        "employee_id": employee.pk,
         "attendances": employee_attendances,
         "attendances_ids": attendances_ids,
     }
@@ -4088,6 +4094,7 @@ def attendance_tab(request, emp_id):
     accounts_ids = json.dumps([instance.id for instance in accounts])
 
     context = {
+        "employee_id": emp_id,
         "requests": requests,
         "attendances_ids": attendances_ids,
         "accounts": accounts,
@@ -4096,6 +4103,109 @@ def attendance_tab(request, emp_id):
         "validate_attendances_ids": validate_attendances_ids,
     }
     return render(request, "tabs/attendance-tab.html", context=context)
+
+
+EMPLOYEE_ACTIVITY_TAB_PAGE_SIZE = 15
+
+
+def _employee_activity_tab_employee(request, emp_id):
+    """
+    Return the employee whose activities may be viewed/exported, or raise
+    PermissionDenied. Allowed: the employee, their reporting manager, and
+    users with attendance view permissions.
+    """
+    employee = get_object_or_404(Employee.objects.entire(), pk=emp_id)
+    user = request.user
+    own_employee = getattr(user, "employee_get", None)
+    reporting_manager = getattr(
+        getattr(employee, "employee_work_info", None), "reporting_manager_id", None
+    )
+    allowed = (
+        (own_employee is not None and own_employee.pk == employee.pk)
+        or (own_employee is not None and reporting_manager == own_employee)
+        or user.has_perm("attendance.view_attendanceactivity")
+        or user.has_perm("attendance.view_attendance")
+    )
+    if not allowed:
+        raise PermissionDenied
+    return employee
+
+
+def _employee_activity_tab_dates(params):
+    """Parse attendance_date_from / attendance_date_till (YYYY-MM-DD)."""
+    from django.utils.dateparse import parse_date as parse_iso_date
+
+    try:
+        date_from = parse_iso_date(params.get("attendance_date_from") or "")
+        date_to = parse_iso_date(params.get("attendance_date_till") or "")
+    except ValueError:
+        date_from = date_to = None
+    if date_from and date_to and date_from > date_to:
+        date_from, date_to = date_to, date_from
+    return date_from, date_to
+
+
+@login_required
+@hx_request_required
+def employee_attendance_activity_tab(request, emp_id):
+    """
+    Daily attendance activities of one employee, shown as the first tab of
+    the Attendance section in the employee view and the user's own profile.
+
+    Visible to the employee themselves, their reporting manager, and users
+    with attendance view permissions.
+    GET: attendance_date_from / attendance_date_till (YYYY-MM-DD), page.
+    """
+    employee = _employee_activity_tab_employee(request, emp_id)
+    date_from, date_to = _employee_activity_tab_dates(request.GET)
+
+    activities = AttendanceActivity.objects.filter(employee_id=employee)
+    if date_from:
+        activities = activities.filter(attendance_date__gte=date_from)
+    if date_to:
+        activities = activities.filter(attendance_date__lte=date_to)
+
+    # Rows come back newest first.
+    rows = build_daily_activity_rows(activities, date_from=date_from, date_to=date_to)
+
+    query = request.GET.copy()
+    query.pop("page", None)
+    return render(
+        request,
+        "tabs/attendance-activity-tab.html",
+        {
+            "employee": employee,
+            "data": Paginator(rows, EMPLOYEE_ACTIVITY_TAB_PAGE_SIZE).get_page(
+                request.GET.get("page")
+            ),
+            "pd": query.urlencode(),
+            "date_from": date_from,
+            "date_to": date_to,
+        },
+    )
+
+
+@login_required
+@require_http_methods(["POST"])
+def employee_attendance_activity_export_start(request, emp_id):
+    """
+    Start the standard Attendance Activities Excel export for one employee.
+    Same workbook as the Attendance Activities page; the employee is pinned
+    server-side and only the From/To dates are taken from the request.
+    """
+    employee = _employee_activity_tab_employee(request, emp_id)
+    date_from, date_to = _employee_activity_tab_dates(request.POST)
+    data = {"employee_id": str(employee.pk)}
+    if date_from:
+        data["attendance_date_from"] = date_from.isoformat()
+    if date_to:
+        data["attendance_date_till"] = date_to.isoformat()
+    return _start_attendance_export_job(
+        request,
+        _attendance_activity_export_filename(),
+        _write_attendance_activity_export_workbook,
+        data=data,
+    )
 
 
 @login_required

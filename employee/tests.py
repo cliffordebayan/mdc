@@ -391,9 +391,22 @@ class EmployeeSearchFilterTests(TestCase):
         self.assertIn(self.target.id, self._search_ids("mic rey"))
         self.assertNotIn(self.target.id, self._search_ids("Michelle Cruz"))
 
-    def test_search_ignores_email_and_branch(self):
+    def test_search_ignores_email(self):
         self.assertNotIn(self.email_only.id, self._search_ids("lookup"))
-        self.assertNotIn(self.branch_only.id, self._search_ids("North"))
+
+    def test_search_finds_by_branch_name_and_code(self):
+        branch = EmployeeWorkInformation.objects.get(
+            employee_id=self.branch_only
+        ).branch_id
+        for value in ["North", "north hub", branch.branch_code.lower()]:
+            with self.subTest(value=value):
+                ids = self._search_ids(value)
+                self.assertIn(self.branch_only.id, ids)
+                self.assertNotIn(self.target.id, ids)
+
+    def test_search_combines_branch_and_name(self):
+        self.assertIn(self.branch_only.id, self._search_ids("North Paolo"))
+        self.assertNotIn(self.branch_only.id, self._search_ids("North Michelle"))
 
 
 class EmployeePortalFlowTests(TestCase):
@@ -1121,3 +1134,46 @@ class EmployeeStatusTransitionTests(TransactionTestCase):
         self.work_info.employee_status = "active"
         with self.assertRaises(ValidationError):
             self.work_info.save()
+
+
+class EmployeeCardColorTests(TestCase):
+    """All cards on /employee/employee-view/ use the plain white card style."""
+
+    def setUp(self):
+        _thread_locals.request = None
+        self.manager_user = User.objects.create_user(
+            username="card-color-manager", password="test"
+        )
+        self.manager = Employee.objects.create(
+            employee_no="CARD-MGR",
+            employee_user_id=self.manager_user,
+            employee_first_name="Card",
+            employee_last_name="Manager",
+            email="card-manager@example.com",
+            phone="0000000301",
+        )
+        self.report = Employee.objects.create(
+            employee_no="CARD-REPORT",
+            employee_first_name="Direct",
+            employee_last_name="Report",
+            email="card-report@example.com",
+            phone="0000000302",
+        )
+        EmployeeWorkInformation.objects.update_or_create(
+            employee_id=self.report,
+            defaults={"reporting_manager_id": self.manager},
+        )
+
+    def tearDown(self):
+        _thread_locals.request = None
+
+    def test_direct_report_card_is_not_tinted(self):
+        self.client.force_login(self.manager_user)
+        response = self.client.get(
+            reverse("employee-view-card"), HTTP_HX_REQUEST="true"
+        )
+
+        self.assertEqual(response.status_code, 200)
+        html = response.content.decode()
+        self.assertIn("Direct Report", html)
+        self.assertNotIn("38.08deg", html)
