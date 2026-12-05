@@ -620,6 +620,7 @@ class EmployeeInsuranceForm(ModelForm):
 
 excel_columns = [
     # Personal
+    ("employee_user_id__date_joined", trans("Date Added")),
     ("employee_no", trans("Employee No")),
     ("get_full_name", trans("Complete Name")),
     ("employee_first_name", trans("First Name")),
@@ -689,6 +690,7 @@ excel_columns = [
     ("employee_insurance", trans("Insurance")),
 ]
 fields_to_remove = [
+    "employee_user_id__date_joined",
     "employee_no",
     "employee_first_name",
     "employee_last_name",

@@ -3846,6 +3846,15 @@ def work_info_export(request):
         bank_written = False
 
         for column_value, column_name in selected_columns:
+            if column_value == "employee_user_id__date_joined":
+                # Account creation date; convert from UTC so early-morning
+                # sign-ups don't show the previous day.
+                user_obj = getattr(employee, "employee_user_id", None)
+                joined = user_obj.date_joined if user_obj else None
+                data = timezone.localtime(joined).strftime("%m/%d/%Y") if joined else ""
+                employees_data[column_name].append(data)
+                continue
+
             if column_value == "age":
                 if employee.dob:
                     age_val = today.year - employee.dob.year - (

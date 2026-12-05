@@ -1,5 +1,6 @@
 from io import BytesIO
-from datetime import date, time
+from datetime import date, datetime, time
+from datetime import timezone as dt_timezone
 import uuid
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.http import HttpResponse
 from django.test import Client, RequestFactory, TestCase, TransactionTestCase
 from django.urls import reverse
+from django.utils import timezone
 
 from attendance.models import Attendance, AttendanceActivity, AttendanceOverTime
 from base.models import Branch, BusinessUnit, Company, EmployeeShift, PayrollGroup
@@ -319,6 +321,38 @@ class EmployeeWorkInfoExportTests(TestCase):
             data_frame["Complete Name"] == "No Unit"
         ].iloc[0]
         self.assertTrue(pd.isna(employee_row["Business Unit Code"]))
+
+    def test_export_date_added_comes_before_employee_no(self):
+        # Late evening UTC is the next day in Asia/Manila; the export must use
+        # the local date, not the UTC one.
+        joined = datetime(2026, 3, 1, 20, 30, tzinfo=dt_timezone.utc)
+        User.objects.filter(pk=self.user.pk).update(date_joined=joined)
+
+        response = self.client.get(
+            reverse("work-info-export"),
+            {
+                "selected_fields": [
+                    "get_full_name",
+                    "employee_no",
+                    "employee_user_id__date_joined",
+                ]
+            },
+        )
+
+        self.assertEqual(response.status_code, 200)
+        data_frame = pd.read_excel(BytesIO(response.content), dtype=str)
+
+        self.assertEqual(
+            data_frame.columns.tolist(),
+            ["Date Added", "Employee No", "Complete Name"],
+        )
+        employee_row = data_frame.loc[
+            data_frame["Complete Name"] == "Export Employee"
+        ].iloc[0]
+        self.assertEqual(
+            employee_row["Date Added"],
+            timezone.localtime(joined).strftime("%m/%d/%Y"),
+        )
 
 
 class EmployeeSearchFilterTests(TestCase):
