@@ -15,6 +15,7 @@ from base.models import (
     EmployeeShift,
     EmployeeShiftDay,
     EmployeeShiftSchedule,
+    validate_shift_span,
 )
 from employee.models import Employee, EmployeeWorkInformation
 
@@ -193,7 +194,14 @@ def update_employee_shift_schedule(
     is_auto_punch_out_enabled=False,
     auto_punch_out_time=None,
 ):
-    """Persist one employee-owned recurring schedule row."""
+    """Persist one employee-owned recurring schedule row.
+
+    Raises ValidationError for a span outside 9-16 hours (e.g. an AM/PM typo
+    such as 21:00-18:00), which would otherwise file next-day punches under
+    the previous day.
+    """
+    if not is_rest_day and start_time and end_time:
+        validate_shift_span(start_time, end_time)
     shift = ensure_employee_owned_shift(employee)
     # Every employee shift schedule requires 9 working hours.
     minimum_working_hour = SHIFT_MINIMUM_WORKING_HOUR

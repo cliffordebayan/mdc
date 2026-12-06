@@ -12893,6 +12893,45 @@ class ShiftRequestListApprovalTests(TestCase):
         portal.refresh_from_db()
         self.assertTrue(portal.approved)
 
+    @patch("attendance.views.portal.synchronize_portal_attendance_shift")
+    @patch("attendance.views.portal._send_portal_shift_change_decision_email")
+    def test_bulk_approve_skips_portal_request_with_am_pm_typo(
+        self, portal_email_mock, sync_mock
+    ):
+        # 21:00-18:00 is a 21h "overnight" span (9 PM typed for 9 AM); applying
+        # it filed next-morning punches under the previous day.
+        portal = self._portal_request()
+        portal.requested_start_time = time(21, 0)
+        portal.requested_end_time = time(18, 0)
+        portal.save()
+
+        response = self.client.post(
+            reverse("shift-request-bulk-approve"),
+            {"ids": json.dumps([portal.pk]), "send_email": "true"},
+        )
+
+        self.assertEqual(response.json()["approved"], 0)
+        self.assertEqual(response.json()["skipped"], 1)
+        portal.refresh_from_db()
+        self.assertFalse(portal.approved)
+        self.assertFalse(
+            EmployeeShiftSchedule._base_manager.filter(
+                shift_id__owner_employee=self.employee,
+                day=self.monday,
+                start_time=time(21, 0),
+            ).exists()
+        )
+        portal_email_mock.assert_not_called()
+        sync_mock.assert_not_called()
+
+    def test_update_employee_shift_schedule_rejects_am_pm_typo_span(self):
+        from django.core.exceptions import ValidationError
+
+        with self.assertRaises(ValidationError):
+            update_employee_shift_schedule(
+                self.employee, self.monday, time(21, 0), time(18, 0)
+            )
+
     @patch("base.views._send_shift_request_decision_email")
     def test_approve_all_respects_filters_and_skips_decided(self, send_email_mock):
         pending_a = self._request(offset=0)

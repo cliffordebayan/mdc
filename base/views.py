@@ -5837,8 +5837,23 @@ def _approve_shift_request(request, shift_request, send_email=False):
     )
 
     if shift_request.request_source == "portal":
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
         from attendance.views.portal import get_real_now, synchronize_portal_attendance_shift
+        from base.models import validate_shift_span
         from employee.methods.shift_ownership import update_employee_shift_schedule
+
+        # Requests filed before span validation existed can still carry AM/PM
+        # typos (e.g. 21:00-18:00); never apply those to the live schedule.
+        try:
+            validate_shift_span(
+                shift_request.requested_start_time,
+                shift_request.requested_end_time,
+            )
+        except DjangoValidationError as error:
+            return False, " ".join(
+                [*map(str, error.messages), str(_("Ask the employee to resubmit with the correct AM/PM."))]
+            )
 
         update_employee_shift_schedule(
             shift_request.employee_id,
@@ -5974,7 +5989,7 @@ def _bulk_approve_message(request, approved, skipped, send_email):
             request,
             _(
                 "%(count)s request(s) were skipped (already decided, overlapping "
-                "an approved request, or not permitted)."
+                "an approved request, invalid shift hours, or not permitted)."
             )
             % {"count": skipped},
         )
