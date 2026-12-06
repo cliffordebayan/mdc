@@ -1514,7 +1514,7 @@ def build_daily_activity_rows(
             table_clock_out_activity = activity
         table_clock_out = _effective_table_clock_out_segment(
             table_clock_out_activity,
-            latest_unclosed,
+            row_context["latest_unclosed_work_activity"],
         )
         late_early_durations = {
             report_type: _activity_late_early_duration(

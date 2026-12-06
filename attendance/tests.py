@@ -10176,6 +10176,42 @@ class DailyActivityRowsTests(SimpleTestCase):
             "23:53",
         )
 
+    @patch("attendance.views.views.format_export_value")
+    @patch("attendance.views.views.Attendance")
+    def test_open_clock_in_on_one_day_does_not_leak_into_other_days(
+        self, attendance_model, format_export_value
+    ):
+        # The export feeds activities oldest-first, so the day with an open
+        # clock-in is processed last; its clock-in must not replace the real
+        # clock-out of every earlier day.
+        employee = SimpleNamespace(id=101)
+        attendance_model.objects.filter.return_value = []
+        format_export_value.side_effect = lambda value, employee: (
+            value.strftime("%H:%M") if isinstance(value, time) else value
+        )
+        day_one = date(2026, 4, 9)
+        day_two = date(2026, 4, 10)
+
+        rows = build_daily_activity_rows(
+            FakeActivityQuerySet(
+                [
+                    self._activity(1, employee, "work", time(9, 0), time(17, 0), attendance_date=day_one),
+                    self._activity(2, employee, "work", time(9, 0), time(17, 0), attendance_date=day_two),
+                    self._activity(3, employee, "work", time(18, 0), attendance_date=day_two),
+                ]
+            )
+        )
+
+        rows_by_date = {row.attendance_date: row for row in rows}
+        self.assertEqual(rows_by_date[day_one].table_clock_out.clock_out, time(17, 0))
+        self.assertEqual(rows_by_date[day_two].table_clock_out.clock_out, time(18, 0))
+        self.assertEqual(
+            _attendance_activity_daily_export_value(
+                rows_by_date[day_one], "daily_clock_out", employee
+            ),
+            "17:00",
+        )
+
     @patch("attendance.views.views.Attendance")
     def test_effective_table_clock_out_orders_overnight_events_by_full_datetime(
         self, attendance_model
